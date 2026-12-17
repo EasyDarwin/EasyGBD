@@ -8,6 +8,9 @@
 #include "EasyGBD_DemoDlg.h"
 #include "afxdialogex.h"
 #include <objbase.h>
+#include <winver.h>
+
+#pragma comment(lib, "version.lib")
 
 #ifdef _DEBUG
 #define new DEBUG_NEW
@@ -90,6 +93,8 @@ CEasyGBDDemoDlg::CEasyGBDDemoDlg(CWnd* pParent /*=nullptr*/)
 	mPreviewResult = 0;
 	memset(mPreviewError, 0x00, sizeof(mPreviewError));
 	mAudioOpened = false;
+	mPreviewStartTick = 0;
+	mFirstFrameRendered = false;
 }
 
 void CEasyGBDDemoDlg::DoDataExchange(CDataExchange* pDX)
@@ -105,6 +110,7 @@ BEGIN_MESSAGE_MAP(CEasyGBDDemoDlg, CDialogEx)
 	ON_WM_DESTROY()
 	ON_BN_CLICKED(IDC_BUTTON_SHUTDOWN, &CEasyGBDDemoDlg::OnBnClickedButtonShutdown)
 	ON_BN_CLICKED(IDC_BUTTON_BROWSE, &CEasyGBDDemoDlg::OnBnClickedButtonBrowse)
+	ON_BN_CLICKED(IDC_BUTTON_SELECT_FILE, &CEasyGBDDemoDlg::OnBnClickedButtonSelectFile)
 	ON_MESSAGE(WM_UPDATE_LOG, OnUpdateLog)
 	ON_MESSAGE(WM_PREVIEW_OP_DONE, OnPreviewOpDone)
 	ON_CBN_SELCHANGE(IDC_COMBO_SOURCE_TYPE, &CEasyGBDDemoDlg::OnCbnSelchangeComboSourceType)
@@ -129,6 +135,53 @@ void SetEditText(int value, CEdit* pEdt)
 	_snwprintf_s(wszText, _countof(wszText), _TRUNCATE, TEXT("%d"), value);
 
 	pEdt->SetWindowTextW(wszText);
+}
+
+static CString GetAppVersionString()
+{
+	CString strVersion;
+	HMODULE hModule = GetModuleHandle(NULL);
+	HRSRC hRes = FindResource(hModule, MAKEINTRESOURCE(VS_VERSION_INFO), RT_VERSION);
+	if (NULL == hRes)
+	{
+		return strVersion;
+	}
+	HGLOBAL hData = LoadResource(hModule, hRes);
+	if (NULL == hData)
+	{
+		return strVersion;
+	}
+	const void* pData = LockResource(hData);
+	if (NULL == pData)
+	{
+		return strVersion;
+	}
+
+	struct LANGANDCODEPAGE
+	{
+		WORD wLanguage;
+		WORD wCodePage;
+	};
+	LANGANDCODEPAGE* lpTranslate = NULL;
+	UINT cbTranslate = 0;
+	if (!VerQueryValue(pData, TEXT("\\VarFileInfo\\Translation"), (LPVOID*)&lpTranslate, &cbTranslate)
+		|| NULL == lpTranslate
+		|| cbTranslate < sizeof(LANGANDCODEPAGE))
+	{
+		return strVersion;
+	}
+
+	TCHAR szSubBlock[64] = { 0 };
+	_stprintf_s(szSubBlock, _countof(szSubBlock), TEXT("\\StringFileInfo\\%04x%04x\\FileVersion"),
+		lpTranslate[0].wLanguage, lpTranslate[0].wCodePage);
+	LPCTSTR lpVersion = NULL;
+	UINT nVersionLen = 0;
+	if (VerQueryValue(pData, szSubBlock, (LPVOID*)&lpVersion, &nVersionLen) && NULL != lpVersion && nVersionLen > 0)
+	{
+		strVersion = lpVersion;
+		strVersion.Trim();
+	}
+	return strVersion;
 }
 
 BOOL CEasyGBDDemoDlg::OnInitDialog()
@@ -163,6 +216,14 @@ BOOL CEasyGBDDemoDlg::OnInitDialog()
 	// TODO: 在此添加额外的初始化代码
 
 	SetWindowText(TEXT("EasyGBD_Demo"));
+
+	CString strVersion = GetAppVersionString();
+	if (!strVersion.IsEmpty())
+	{
+		CString strTitle;
+		strTitle.Format(TEXT("EasyGBD_Demo v%s"), strVersion.GetString());
+		SetWindowText(strTitle);
+	}
 
 	if (pGBDVideoDlg == NULL)
 	{
@@ -243,6 +304,11 @@ BOOL CEasyGBDDemoDlg::OnInitDialog()
 	pComboxSourceType->AddString(TEXT("网络串流"));
 	pComboxSourceType->SetCurSel(0);
 	pEdtSourceURL->ShowWindow(SW_HIDE);
+	CWnd* pBtnSelectFile = GetDlgItem(IDC_BUTTON_SELECT_FILE);
+	if (NULL != pBtnSelectFile)
+	{
+		pBtnSelectFile->ShowWindow(SW_HIDE);
+	}
 
 	pComboxProtocolType->AddString(TEXT("GB/T28181"));
 	//pComboxProtocolType->AddString(TEXT("国网B"));
@@ -667,9 +733,20 @@ bool CEasyGBDDemoDlg::PrepareOpenSource(int& sourceTypeOut, char* urlOut, int ur
 	{
 		GetEditText(urlOut, urlSize, pEdtSourceURL);
 
-		if ('\0' == urlOut[0] || (int)strlen(urlOut) < 16)
+		bool isLocalFile = false;
+		if ('\0' != urlOut[0])
 		{
-			errorMsg = TEXT("请输入有效的流地址");
+			wchar_t wszLocalPath[1024] = { 0 };
+			if (MByteToWChar(urlOut, wszLocalPath, _countof(wszLocalPath)) && '\0' != wszLocalPath[0])
+			{
+				DWORD dwAttr = GetFileAttributesW(wszLocalPath);
+				isLocalFile = (INVALID_FILE_ATTRIBUTES != dwAttr) && (0 == (dwAttr & FILE_ATTRIBUTE_DIRECTORY));
+			}
+		}
+
+		if ('\0' == urlOut[0] || (!isLocalFile && (int)strlen(urlOut) < 16))
+		{
+			errorMsg = TEXT("请输入有效的流地址或选择本地视频文件");
 			if (NULL != pEdtSourceURL)	pEdtSourceURL->SetFocus();
 			urlOut[0] = '\0';
 			return false;
@@ -684,7 +761,41 @@ bool CEasyGBDDemoDlg::OpenSourceInternal(int nIndex, const char* szURL, int audi
 {
 	sourceType = nIndex;
 	mGB28181Device.pChannel.userptr = this;
+	mPreviewStartTick = GetTickCount64();
+	mFirstFrameRendered = false;
+	findLocalKeyframe = false;
 
+	// 开启阶段就允许回调入队，避免连接初期到达的首个关键帧因 isPreview 仍为 false 被丢弃
+	isPreview = true;
+
+	// 先启动渲染线程，首个关键帧到达后可立即解码显示
+	if (NULL == pRenderThread)
+	{
+		CreateOSThread(&pRenderThread, __VideoRenderThread, this, 0);
+	}
+
+	// rtsp
+	if (streamClientHandle == NULL)
+	{
+		EasyStreamClient_Init(&streamClientHandle, 0);
+		if (NULL == streamClientHandle)
+		{
+			return false;
+		}
+
+		EasyStreamClient_SetAudioEnable(streamClientHandle, 1);
+		if (nIndex == 1)
+		{
+			EasyStreamClient_SetAudioOutFormat(streamClientHandle, EASY_SDK_AUDIO_CODEC_G711U, 8000, 1);
+		}
+
+		EasyStreamClient_SetCallback(streamClientHandle, __EasyStreamClientCallBack);
+		ULONGLONG openStartTick = GetTickCount64();
+		EasyStreamClient_OpenStream(streamClientHandle, (char*)szURL, EASY_RTP_OVER_TCP, &mGB28181Device.pChannel, 1000, 20, 1);
+		OutputLog("视频源打开返回耗时: %u ms\n", (unsigned int)(GetTickCount64() - openStartTick));
+	}
+
+	// 音频采集放在视频流启动之后，避免打开音频设备阻塞视频首帧显示
 	if (nIndex == 0 && NULL != szURL && '\0' != szURL[0])
 	{
 		int openDeviceRet = libAudioCapturer_OpenAudioCaptureDevice(audioDeviceIndex);
@@ -707,30 +818,6 @@ bool CEasyGBDDemoDlg::OpenSourceInternal(int nIndex, const char* szURL, int audi
 
 			libGB28181Device_SetAudioFormat(mGB28181Device.pChannel.id, EASY_SDK_AUDIO_CODEC_G711U, 8000, 1, 16);
 		}
-	}
-
-	// rtsp
-	if (streamClientHandle == NULL)
-	{
-		EasyStreamClient_Init(&streamClientHandle, 0);
-		if (NULL == streamClientHandle)
-		{
-			return false;
-		}
-
-		EasyStreamClient_SetAudioEnable(streamClientHandle, 1);
-		if (nIndex == 1)
-		{
-			EasyStreamClient_SetAudioOutFormat(streamClientHandle, EASY_SDK_AUDIO_CODEC_G711U, 8000, 1);
-		}
-
-		EasyStreamClient_SetCallback(streamClientHandle, __EasyStreamClientCallBack);
-		EasyStreamClient_OpenStream(streamClientHandle, (char*)szURL, EASY_RTP_OVER_TCP, &mGB28181Device.pChannel, 1000, 20, 1);
-	}
-	// render
-	if (NULL == pRenderThread)
-	{
-		CreateOSThread(&pRenderThread, __VideoRenderThread, this, 0);
 	}
 	return true;
 }
@@ -793,6 +880,8 @@ bool CEasyGBDDemoDlg::CloseSource()
 		D3D_Release(&localVideoRender.d3dHandle);
 		localVideoRender.d3dHandle = NULL;
 	}
+	isPreview = false;
+	findLocalKeyframe = false;
 	sourceType = -1;
 	return true;
 }
@@ -808,6 +897,7 @@ void CEasyGBDDemoDlg::StartPreviewOperation(int action)
 	mPreviewResult = 0;
 	mPreviewError[0] = '\0';
 	mPreviewBusy = true;
+	UpdateSelectFileButton();
 
 	if (NULL != pMfcBtnPreview)
 	{
@@ -832,6 +922,7 @@ void CEasyGBDDemoDlg::StartPreviewOperation(int action)
 	if (NULL == mPreviewOpThread)
 	{
 		mPreviewBusy = false;
+		UpdateSelectFileButton();
 		if (action == PREVIEW_ACTION_OPEN)
 		{
 			if (NULL != pComboxSourceType)	pComboxSourceType->EnableWindow(TRUE);
@@ -1541,12 +1632,26 @@ LRESULT CEasyGBDDemoDlg::OnPreviewOpDone(WPARAM, LPARAM)
 
 	if (NULL != pMfcBtnPreview)	pMfcBtnPreview->EnableWindow(TRUE);
 	if (NULL != pMfcBtnStartup)	pMfcBtnStartup->EnableWindow(TRUE);
+	UpdateSelectFileButton();
 	return 0;
 }
 
 
 
 
+
+void CEasyGBDDemoDlg::UpdateSelectFileButton()
+{
+	CWnd* pBtnSelectFile = GetDlgItem(IDC_BUTTON_SELECT_FILE);
+	if (NULL == pBtnSelectFile)
+	{
+		return;
+	}
+	int nIndex = (NULL != pComboxSourceType) ? pComboxSourceType->GetCurSel() : 0;
+	bool isLocalVideo = (nIndex == 0);
+	pBtnSelectFile->ShowWindow(isLocalVideo ? SW_HIDE : SW_SHOW);
+	pBtnSelectFile->EnableWindow(!isLocalVideo && !isPreview && !mPreviewBusy);
+}
 
 void CEasyGBDDemoDlg::OnCbnSelchangeComboSourceType()
 {
@@ -1556,6 +1661,34 @@ void CEasyGBDDemoDlg::OnCbnSelchangeComboSourceType()
 	if (pComboxAudioList)	pComboxAudioList->ShowWindow(isLocalVideo ? SW_SHOW : SW_HIDE);
 
 	if (NULL != pEdtSourceURL)	pEdtSourceURL->ShowWindow(isLocalVideo ? SW_HIDE : SW_SHOW);
+	UpdateSelectFileButton();
+}
+
+void CEasyGBDDemoDlg::OnBnClickedButtonSelectFile()
+{
+	if (mPreviewBusy || isPreview || NULL == pEdtSourceURL)
+	{
+		return;
+	}
+
+	CString strInitPath;
+	CString strCurrent;
+	pEdtSourceURL->GetWindowText(strCurrent);
+	strCurrent.Trim();
+	if (!strCurrent.IsEmpty() && strCurrent.Find(TEXT("://")) < 0)
+	{
+		strInitPath = strCurrent;
+	}
+
+	CFileDialog file(TRUE, NULL, strInitPath,
+		OFN_FILEMUSTEXIST | OFN_HIDEREADONLY | OFN_PATHMUSTEXIST,
+		TEXT("视频文件(*.mp4;*.avi;*.mkv;*.flv;*.mov;*.wmv;*.ts;*.m4v;*.mpg;*.mpeg;*.h264;*.h265;*.264;*.265)|*.mp4;*.avi;*.mkv;*.flv;*.mov;*.wmv;*.ts;*.m4v;*.mpg;*.mpeg;*.h264;*.265;*.264;*.h265|所有文件(*.*)|*.*||"),
+		this);
+	if (file.DoModal() == IDOK)
+	{
+		pEdtSourceURL->SetWindowTextW(file.GetPathName());
+		pEdtSourceURL->SetFocus();
+	}
 }
 
 void CEasyGBDDemoDlg::RecycleFrameBufferLocked(char* pData, int capacity)
@@ -1612,23 +1745,39 @@ void CEasyGBDDemoDlg::ProcessLocalVideoToQueue(void* pBuf, EASY_FRAME_INFO* _fra
 	localFrameInfo.pbuf = pData;
 	localFrameInfo.capacity = capacity;
 
+	bool isRaw = (rawVideo == 0x01);
+	bool isKeyFrame = isRaw || _frameInfo->type == EASY_SDK_VIDEO_FRAME_I || _frameInfo->type == EASY_SDK_VIDEO_FRAME_J;
+	bool enqueued = false;
+
 	LockMutex(&mutexLocalFrame);
-	if (localFrameQueueCount >= LOCAL_FRAME_QUEUE_CAPACITY)
+	if (!isRaw && isKeyFrame && localFrameQueueCount > 0)
 	{
-		// 队列满时丢弃最旧一帧，其缓冲回收到缓冲池
-		FRAME_INFO_T& oldest = localFrameQueue[localFrameQueueHead];
-		RecycleFrameBufferLocked(oldest.pbuf, oldest.capacity);
-		memset(&oldest, 0x00, sizeof(FRAME_INFO_T));
-		localFrameQueueHead = (localFrameQueueHead + 1) % LOCAL_FRAME_QUEUE_CAPACITY;
-		localFrameQueueCount--;
+		// 新关键帧到达时丢弃队列中的旧帧，直接从最新关键帧开始解码，避免起播/恢复时等待下一个关键帧
+		for (int i = 0; i < localFrameQueueCount; i++)
+		{
+			int idx = (localFrameQueueHead + i) % LOCAL_FRAME_QUEUE_CAPACITY;
+			RecycleFrameBufferLocked(localFrameQueue[idx].pbuf, localFrameQueue[idx].capacity);
+			memset(&localFrameQueue[idx], 0x00, sizeof(FRAME_INFO_T));
+		}
+		localFrameQueueHead = 0;
+		localFrameQueueCount = 0;
 	}
 
-	int tail = (localFrameQueueHead + localFrameQueueCount) % LOCAL_FRAME_QUEUE_CAPACITY;
-	localFrameQueue[tail] = localFrameInfo;
-	localFrameQueueCount++;
+	if (localFrameQueueCount >= LOCAL_FRAME_QUEUE_CAPACITY)
+	{
+		// 队列满时丢弃新帧，而不是挤出最旧帧，避免把关键帧挤出队列导致解码长时间停摆
+		RecycleFrameBufferLocked(pData, capacity);
+	}
+	else
+	{
+		int tail = (localFrameQueueHead + localFrameQueueCount) % LOCAL_FRAME_QUEUE_CAPACITY;
+		localFrameQueue[tail] = localFrameInfo;
+		localFrameQueueCount++;
+		enqueued = true;
+	}
 	UnlockMutex(&mutexLocalFrame);
 
-	if (NULL != mFrameEvent)
+	if (enqueued && NULL != mFrameEvent)
 	{
 		SetEvent(mFrameEvent);
 	}
@@ -1677,11 +1826,6 @@ int		CEasyGBDDemoDlg::ProcessLocalVideoFromQueue(int clear)
 	if (isPreview && NULL != frame.pbuf)
 	{
 		RenderVideo(&localVideoRender, frame.pbuf, &frame.info, frame.rawVideo);
-		findLocalKeyframe = false;
-	}
-	else
-	{
-		findLocalKeyframe = true;
 	}
 
 	if (NULL != frame.pbuf)
@@ -1698,6 +1842,7 @@ void	CEasyGBDDemoDlg::RenderVideo(VIDEO_RENDER_T* pRender, void* pBuf, EASY_FRAM
 {
 	if (NULL == pRender->transcodeHandle)
 	{
+		findLocalKeyframe = false;
 		if (rawVideo == 0x01)
 		{
 			static int dstPixelFormat = 1;	//YUY2
@@ -1719,69 +1864,90 @@ void	CEasyGBDDemoDlg::RenderVideo(VIDEO_RENDER_T* pRender, void* pBuf, EASY_FRAM
 		}
 	}
 
-	if (NULL != pRender->transcodeHandle)
+	if (NULL == pRender->transcodeHandle)
 	{
-		unsigned char* rgbData = NULL;
-		int rgbSize = 0;
-		if (rawVideo == 0x01)
-		{
-			TransCode_SwsScale(pRender->transcodeHandle, (unsigned char*)pBuf, &rgbData, &rgbSize);
-		}
-		else
-		{
-			TRANSCODE_DECODE_CALLBACK decodeCB = NULL;
-			TRANSCODE_ENCODE_CALLBACK encodeCB = NULL;
-			int width = 0, height = 0;
-			int keyFrame = 0;
-			int ret = TransCode_TransCodeVideo(pRender->transcodeHandle, (char*)pBuf, _frameInfo->length,
-				&width, &height, (char**)&rgbData, (int*)&rgbSize, &keyFrame,
-				decodeCB, NULL,
-				encodeCB, NULL, 0, true);
+		return;
+	}
 
-			if (ret != 0)							return;
-			if (width < 1 || height < 1)			return;
-			if (rgbSize < width * height)			return;
-
-			if (_frameInfo->width < 1)	_frameInfo->width = width;
-			if (_frameInfo->height < 1)	_frameInfo->height = height;
+	unsigned char* rgbData = NULL;
+	int rgbSize = 0;
+	if (rawVideo == 0x01)
+	{
+		TransCode_SwsScale(pRender->transcodeHandle, (unsigned char*)pBuf, &rgbData, &rgbSize);
+	}
+	else
+	{
+		// 首个关键帧到达前跳过P/B帧，避免无效解码调用拖慢首帧显示
+		if (!findLocalKeyframe && (_frameInfo->type == EASY_SDK_VIDEO_FRAME_P || _frameInfo->type == EASY_SDK_VIDEO_FRAME_B))
+		{
+			return;
 		}
 
-		if (NULL == pRender->d3dHandle)
+		TRANSCODE_DECODE_CALLBACK decodeCB = NULL;
+		TRANSCODE_ENCODE_CALLBACK encodeCB = NULL;
+		int width = 0, height = 0;
+		int keyFrame = 0;
+		int ret = TransCode_TransCodeVideo(pRender->transcodeHandle, (char*)pBuf, _frameInfo->length,
+			&width, &height, (char**)&rgbData, (int*)&rgbSize, &keyFrame,
+			decodeCB, NULL,
+			encodeCB, NULL, 0, true);
+
+		if (ret != 0)							return;
+		if (width < 1 || height < 1)			return;
+		if (rgbSize < width * height)			return;
+
+		if (_frameInfo->width < 1)	_frameInfo->width = width;
+		if (_frameInfo->height < 1)	_frameInfo->height = height;
+
+		findLocalKeyframe = true;
+	}
+
+	if (NULL == rgbData)
+	{
+		return;
+	}
+
+	RECT rcSrc, rcDst;
+	SetRect(&rcSrc, 0, 0, _frameInfo->width, _frameInfo->height);
+	::GetClientRect(pRender->renderHwnd, &rcDst);
+
+	// 窗口尺寸变化时才重建D3D，并直接按最新尺寸初始化，避免首帧创建后又被释放重建
+	if (!EqualRect(&rcDst, &pRender->renderRect))
+	{
+		if (pRender->d3dHandle)
 		{
-			char fontName[32] = { 0 };
-			SafeStrCopy(fontName, sizeof(fontName), "Arial");
-			D3D_FONT    d3dFont;
-			memset(&d3dFont, 0x00, sizeof(D3D_FONT));
-			MByteToWChar(fontName, d3dFont.name, sizeof(d3dFont.name) / sizeof(d3dFont.name[0]));
-			d3dFont.size = 36;
-			d3dFont.width = 36;
-			D3D_Initial(&pRender->d3dHandle, pRender->renderHwnd, _frameInfo->width, _frameInfo->height, 0, 1, D3D_FORMAT_YUY2, &d3dFont);
+			D3D_Release(&pRender->d3dHandle);
+		}
+		CopyRect(&pRender->renderRect, &rcDst);
+	}
+
+	if (NULL == pRender->d3dHandle)
+	{
+		char fontName[32] = { 0 };
+		SafeStrCopy(fontName, sizeof(fontName), "Arial");
+		D3D_FONT    d3dFont;
+		memset(&d3dFont, 0x00, sizeof(D3D_FONT));
+		MByteToWChar(fontName, d3dFont.name, sizeof(d3dFont.name) / sizeof(d3dFont.name[0]));
+		d3dFont.size = 36;
+		d3dFont.width = 36;
+		D3D_Initial(&pRender->d3dHandle, pRender->renderHwnd, _frameInfo->width, _frameInfo->height, 0, 1, D3D_FORMAT_YUY2, &d3dFont);
+	}
+
+	if (pRender->d3dHandle)
+	{
+		int ret = D3D_UpdateData(pRender->d3dHandle, 0, rgbData, _frameInfo->width, _frameInfo->height, &rcSrc, NULL);
+		if (ret != 0)
+		{
+			ret = D3D_UpdateData(pRender->d3dHandle, 0, rgbData, _frameInfo->width, _frameInfo->height, &rcSrc, NULL);
 		}
 
-		if (pRender->d3dHandle && rgbData)// && rgbSize == width * height * 3)
+		int ShownToScale = 1;
+		D3D_Render(pRender->d3dHandle, pRender->renderHwnd, ShownToScale, &rcDst, 0, NULL);// 1, & osd);
+
+		if (!mFirstFrameRendered)
 		{
-			RECT rcSrc, rcDst;
-			SetRect(&rcSrc, 0, 0, _frameInfo->width, _frameInfo->height);
-			::GetClientRect(pRender->renderHwnd, &rcDst);
-			if (!EqualRect(&rcDst, &pRender->renderRect))
-			{
-				if (pRender->d3dHandle)
-				{
-					D3D_Release(&pRender->d3dHandle);
-				}
-				CopyRect(&pRender->renderRect, &rcDst);
-
-				return;
-			}
-			
-			int ret = D3D_UpdateData(pRender->d3dHandle, 0, rgbData, _frameInfo->width, _frameInfo->height, &rcSrc, NULL);
-			if (ret != 0)
-			{
-				ret = D3D_UpdateData(pRender->d3dHandle, 0, rgbData, _frameInfo->width, _frameInfo->height, &rcSrc, NULL);
-			}
-
-			int ShownToScale = 1;
-			D3D_Render(pRender->d3dHandle, pRender->renderHwnd, ShownToScale, &rcDst, 0, NULL);// 1, & osd);
+			mFirstFrameRendered = true;
+			OutputLog("预览首帧显示耗时: %u ms\n", (unsigned int)(GetTickCount64() - mPreviewStartTick));
 		}
 	}
 }

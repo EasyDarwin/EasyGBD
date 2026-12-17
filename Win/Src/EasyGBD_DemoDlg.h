@@ -187,6 +187,8 @@ public:
 	int				mPreviewResult;
 	char			mPreviewError[256];
 	bool			mAudioOpened;
+	ULONGLONG		mPreviewStartTick;
+	bool			mFirstFrameRendered;
 
 	void LockGB28181() { LockMutex(&mutexGB28181); }
 	void UnlockGB28181() { UnlockMutex(&mutexGB28181); }
@@ -206,6 +208,7 @@ public:
 	bool CloseSource();
 	void StartPreviewOperation(int action);
 	static DWORD WINAPI PreviewOpThreadProc(void* lpParam);
+	void UpdateSelectFileButton();
 
 	void ProcessLocalVideoToQueue(void* pBuf, EASY_FRAME_INFO* _frameInfo, int rawVideo);
 	int ProcessLocalVideoFromQueue(int clear);
@@ -232,6 +235,7 @@ public:
 	afx_msg void OnDestroy();
 	afx_msg void OnBnClickedButtonShutdown();
 	afx_msg void OnBnClickedButtonBrowse();
+	afx_msg void OnBnClickedButtonSelectFile();
 	afx_msg void OnCbnSelchangeComboSourceType();
 	afx_msg void OnBnClickedButtonSetLongLat();
 	afx_msg void OnBnClickedMfcbuttonBrowse();

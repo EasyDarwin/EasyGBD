@@ -39,6 +39,7 @@
 #define IDC_MFCBUTTON_BROWSE            1027
 #define IDC_MFCLINK1                    1028
 #define IDC_STATIC_LOCAL                1029
+#define IDC_BUTTON_SELECT_FILE          1030
 
 // Next default values for new objects
 // 
