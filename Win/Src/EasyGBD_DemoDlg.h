@@ -30,6 +30,10 @@ using namespace std;
 typedef vector<string>	LOG_VECTOR;
 
 #define WM_UPDATE_LOG		(WM_USER+1001)
+#define WM_PREVIEW_OP_DONE	(WM_USER+1002)
+
+#define PREVIEW_ACTION_OPEN		0
+#define PREVIEW_ACTION_CLOSE	1
 
 typedef struct __GB28181_CHANNEL_T
 {
@@ -75,9 +79,20 @@ typedef struct __FRAME_INFO_T
 	int		rawVideo;
 	EASY_FRAME_INFO	info;
 	char* pbuf;
+	int		capacity;
 
 }FRAME_INFO_T;
 typedef std::vector< FRAME_INFO_T>	FRAME_INFO_VECTOR;
+
+#define LOCAL_FRAME_QUEUE_CAPACITY	4
+#define LOG_MAX_CHARS				(32 * 1024)
+
+typedef struct __FRAME_BUFFER_T
+{
+	char*	data;
+	int		capacity;
+}FRAME_BUFFER_T;
+typedef std::vector< FRAME_BUFFER_T>	FRAME_BUFFER_VECTOR;
 
 typedef struct __VIDEO_RENDER_T
 {
@@ -146,14 +161,36 @@ public:
 	void	UnlockLogMutex() { UnlockMutex(&mLogMutex); }
 	LOG_VECTOR		mLogVector;
 	OSMutex			mLogMutex;
+	LONG			mLogPostPending;
 
-	int					sourceType;			// 0x00(USB Camera)		0x01(pull stream)
+	volatile int		sourceType;			// 0x00(USB Camera)		0x01(pull stream)
 	OSMutex				mutexLocalFrame;
-	FRAME_INFO_VECTOR	localFrameInfoVector; // 本地渲染
-	bool			isPreview;		// 预览
+	OSMutex				mutexGB28181;
+	// 预览帧环形队列，容量固定，帧缓冲从缓冲池复用
+	FRAME_INFO_T		localFrameQueue[LOCAL_FRAME_QUEUE_CAPACITY];
+	int					localFrameQueueHead;
+	int					localFrameQueueCount;
+	FRAME_BUFFER_VECTOR	localFrameBufferPool;
+	HANDLE				mFrameEvent;
+	volatile bool		isPreview;		// 预览
 	Easy_Handle  streamClientHandle;
 	VIDEO_RENDER_T	localVideoRender;
 	bool			findLocalKeyframe;
+
+	// 预览开关的异步操作状态（UI线程访问）
+	bool			mPreviewBusy;
+	HANDLE			mPreviewOpThread;
+	int				mPreviewAction;
+	int				mPreviewSourceType;
+	int				mPreviewAudioDeviceIndex;
+	char			mPreviewURL[1024];
+	int				mPreviewResult;
+	char			mPreviewError[256];
+	bool			mAudioOpened;
+
+	void LockGB28181() { LockMutex(&mutexGB28181); }
+	void UnlockGB28181() { UnlockMutex(&mutexGB28181); }
+	void RecycleFrameBufferLocked(char* pData, int capacity);
 
 
 
@@ -164,14 +201,18 @@ public:
 
 	void LoadLocalDevice();
 	bool OpenSource();
+	bool PrepareOpenSource(int& sourceTypeOut, char* urlOut, int urlSize, int& audioDeviceIndex, CString& errorMsg);
+	bool OpenSourceInternal(int nIndex, const char* szURL, int audioDeviceIndex);
 	bool CloseSource();
+	void StartPreviewOperation(int action);
+	static DWORD WINAPI PreviewOpThreadProc(void* lpParam);
 
 	void ProcessLocalVideoToQueue(void* pBuf, EASY_FRAME_INFO* _frameInfo, int rawVideo);
 	int ProcessLocalVideoFromQueue(int clear);
 	void RenderVideo(VIDEO_RENDER_T* pRender, void* pBuf, EASY_FRAME_INFO* _frameInfo, int rawVideo);
 
 	bool isNumber(const char* str);
-	protected:
+protected:
 	virtual void DoDataExchange(CDataExchange* pDX);	// DDX/DDV 支持
 
 // 实现
@@ -185,6 +226,7 @@ protected:
 	afx_msg HCURSOR OnQueryDragIcon();
 	DECLARE_MESSAGE_MAP()
 	afx_msg LRESULT OnUpdateLog(WPARAM, LPARAM);
+	afx_msg LRESULT OnPreviewOpDone(WPARAM, LPARAM);
 public:
 	afx_msg void OnBnClickedButtonStart();
 	afx_msg void OnDestroy();

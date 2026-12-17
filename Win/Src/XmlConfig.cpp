@@ -2,6 +2,22 @@
 #include "tinyxml/tinystr.h"
 #include "tinyxml/tinyxml.h"
 #include <time.h>
+#include <string.h>
+#include <stdio.h>
+
+static void SafeCopyText(char* dst, size_t dstSize, const char* src)
+{
+	if (NULL == dst || 0 == dstSize)
+	{
+		return;
+	}
+	if (NULL == src)
+	{
+		dst[0] = '\0';
+		return;
+	}
+	strncpy_s(dst, dstSize, src, _TRUNCATE);
+}
 
 XmlConfig::XmlConfig(void)
 {
@@ -34,21 +50,21 @@ int		XmlConfig::LoadConfig(const char *filename, XML_CONFIG_T *pConfig)
 		if (NULL != _timetmp)   strftime(szTime, 32, "%Y%m%d%H%M%S", _timetmp);*/
 
 		xmlConfig.SipType = 0;
-		strcpy(xmlConfig.serverSipID, "34020000002000000001");
-		strcpy(xmlConfig.serverDomain, "3402000000");
-		strcpy(xmlConfig.serverIP, "demo.easygbs.com");
+		SafeCopyText(xmlConfig.serverSipID, sizeof(xmlConfig.serverSipID), "34020000002000000001");
+		SafeCopyText(xmlConfig.serverDomain, sizeof(xmlConfig.serverDomain), "3402000000");
+		SafeCopyText(xmlConfig.serverIP, sizeof(xmlConfig.serverIP), "demo.easygbs.com");
 		xmlConfig.serverSipPort = 30310;
 		xmlConfig.registerExpire = 3600;
 		xmlConfig.heartbeatCount = 3;
 		xmlConfig.heartbeatInterval = 60;
-		strcpy(xmlConfig.protocol, "UDP");
-		strcpy(xmlConfig.password, "12345678");
-		strcpy(xmlConfig.localSipID, "34020000001110000009");
+		SafeCopyText(xmlConfig.protocol, sizeof(xmlConfig.protocol), "UDP");
+		SafeCopyText(xmlConfig.password, sizeof(xmlConfig.password), "12345678");
+		SafeCopyText(xmlConfig.localSipID, sizeof(xmlConfig.localSipID), "34020000001110000009");
 		xmlConfig.localPort = 15090;
-		sprintf(xmlConfig.deviceName, "EasyGBD-win-%d", randValue);
-		strcpy(xmlConfig.sourcePath, "rtsp://");
+		_snprintf_s(xmlConfig.deviceName, sizeof(xmlConfig.deviceName), _TRUNCATE, "EasyGBD-win-%d", randValue);
+		SafeCopyText(xmlConfig.sourcePath, sizeof(xmlConfig.sourcePath), "rtsp://");
 
-		strcpy(xmlConfig.channels.cid, "34020000001310000001");
+		SafeCopyText(xmlConfig.channels.cid, sizeof(xmlConfig.channels.cid), "34020000001310000001");
 
 		SaveConfig(filename, &xmlConfig);			//不存在配置文件, 生成一个新的配置文件
 		if (NULL != pConfig)		memcpy(pConfig, &xmlConfig, sizeof(XML_CONFIG_T));
@@ -69,13 +85,13 @@ int		XmlConfig::LoadConfig(const char *filename, XML_CONFIG_T *pConfig)
 		if (pE && pE->GetText())		xmlConfig.SipType = atoi(pE->GetText());
 
 		pE = pServerConfigXML->FirstChildElement("serverSipID");
-		if (pE && pE->GetText())		strcpy(xmlConfig.serverSipID, pE->GetText());
+		if (pE && pE->GetText())		SafeCopyText(xmlConfig.serverSipID, sizeof(xmlConfig.serverSipID), pE->GetText());
 
 		pE = pServerConfigXML->FirstChildElement("serverDomain");
-		if (pE && pE->GetText())		strcpy(xmlConfig.serverDomain, pE->GetText());
+		if (pE && pE->GetText())		SafeCopyText(xmlConfig.serverDomain, sizeof(xmlConfig.serverDomain), pE->GetText());
 
 		pE = pServerConfigXML->FirstChildElement("serverIP");
-		if (pE && pE->GetText())		strcpy(xmlConfig.serverIP, pE->GetText());
+		if (pE && pE->GetText())		SafeCopyText(xmlConfig.serverIP, sizeof(xmlConfig.serverIP), pE->GetText());
 
 		pE = pServerConfigXML->FirstChildElement("serverSipPort");
 		if (pE && pE->GetText())		xmlConfig.serverSipPort = atoi(pE->GetText());
@@ -90,29 +106,29 @@ int		XmlConfig::LoadConfig(const char *filename, XML_CONFIG_T *pConfig)
 		if (pE && pE->GetText())		xmlConfig.heartbeatInterval = atoi(pE->GetText());
 
 		pE = pServerConfigXML->FirstChildElement("protocol");
-		if (pE && pE->GetText())		strcpy(xmlConfig.protocol, pE->GetText());
+		if (pE && pE->GetText())		SafeCopyText(xmlConfig.protocol, sizeof(xmlConfig.protocol), pE->GetText());
 
 		pE = pServerConfigXML->FirstChildElement("password");
-		if (pE && pE->GetText())		strcpy(xmlConfig.password, pE->GetText());
+		if (pE && pE->GetText())		SafeCopyText(xmlConfig.password, sizeof(xmlConfig.password), pE->GetText());
 
 		pE = pServerConfigXML->FirstChildElement("localSipID");
-		if (pE && pE->GetText())		strcpy(xmlConfig.localSipID, pE->GetText());
+		if (pE && pE->GetText())		SafeCopyText(xmlConfig.localSipID, sizeof(xmlConfig.localSipID), pE->GetText());
 
 		pE = pServerConfigXML->FirstChildElement("localPort");
 		if (pE && pE->GetText())		xmlConfig.localPort = atoi(pE->GetText());
 
 		pE = pServerConfigXML->FirstChildElement("deviceName");
-		if (pE && pE->GetText())		strcpy(xmlConfig.deviceName, pE->GetText());
+		if (pE && pE->GetText())		SafeCopyText(xmlConfig.deviceName, sizeof(xmlConfig.deviceName), pE->GetText());
 
 		pE = pServerConfigXML->FirstChildElement("sourcePath");
-		if (pE && pE->GetText())		strcpy(xmlConfig.sourcePath, pE->GetText());
+		if (pE && pE->GetText())		SafeCopyText(xmlConfig.sourcePath, sizeof(xmlConfig.sourcePath), pE->GetText());
 
-		TiXmlElement* pChannelConfigXML = pServerConfigXML->FirstChild("Channels")->ToElement();
+		TiXmlElement* pChannelConfigXML = pServerConfigXML->FirstChildElement("Channels");
 		if (pChannelConfigXML != NULL)
 		{
 			pE = pChannelConfigXML->FirstChildElement("cid");
 			if (pE && pE->GetText()) {
-				strcpy(xmlConfig.channels.cid, pE->GetText());
+				SafeCopyText(xmlConfig.channels.cid, sizeof(xmlConfig.channels.cid), pE->GetText());
 			}
 		}
 
@@ -140,7 +156,7 @@ int	AddElement(char *propertyName, char *propertyValue, TiXmlElement *pParent)
 int	AddElement(char *propertyName, int value, TiXmlElement *pParent)
 {
 	char sztmp[16] = {0};
-	sprintf(sztmp, "%d", value);
+	_snprintf_s(sztmp, sizeof(sztmp), _TRUNCATE, "%d", value);
 
 	TiXmlElement *pProperty = new TiXmlElement(propertyName);
 	TiXmlText* pValue = new TiXmlText(sztmp);
@@ -194,6 +210,7 @@ void	XmlConfig::SaveConfig(const char *filename, XML_CONFIG_T *pConfig)
 	if (xmlDoc.SaveFile())
 	{
 	}
+	delete pChannelElm;
 	delete pRootElm;
 }
 

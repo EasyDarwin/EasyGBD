@@ -5,3 +5,8 @@ Win/Bin/gb28181device-1.log
 Android/qr/build/
 Android/.idea/
 *.log
+/Win/Src/EasyGBD_Demo/Release
+/Win/Src/EasyGBD_Demo/x64
+*.exe
+*.pdb
+*.exe

@@ -15,6 +15,9 @@
 
 bool MByteToWCharEx(LPCSTR lpcszStr, LPWSTR lpwszStr, DWORD dwSize);
 bool WCharToMByteEx(LPCWSTR lpcwszStr, LPSTR lpszStr, DWORD dwSize);
+bool MByteToWChar(LPCSTR lpcszStr, LPWSTR lpwszStr, DWORD dwSize);
+bool WCharToMByte(LPCWSTR lpcwszStr, LPSTR lpszStr, DWORD dwSize);
+void SafeStrCopy(char* dst, size_t dstSize, const char* src);
 
 void GetEditText(char* out, int size, CEdit* pEdt);
 

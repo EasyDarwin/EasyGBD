@@ -13,40 +13,116 @@ DEFINE_GUID(IID_ICreateDevEnum, 0x29840822, 0x5b84, 0x11d0, 0xbd, 0x3b, 0x00, 0x
 #include <uuids.h>
 #pragma comment(lib, "strmiids.lib")
 
-bool MByteToWCharEx(LPCSTR lpcszStr, LPWSTR lpwszStr, DWORD dwSize)
+static bool MByteToWCharWithCP(UINT codePage, LPCSTR lpcszStr, LPWSTR lpwszStr, DWORD dwSize)
 {
-	// Get the required size of the buffer that receives the Unicode
-	// string.
-	DWORD dwMinSize;
-	dwMinSize = MultiByteToWideChar(CP_ACP, 0, lpcszStr, -1, NULL, 0);
-
-	if (dwSize < dwMinSize)
+	if (NULL == lpwszStr || 0 == dwSize)
+	{
+		return false;
+	}
+	lpwszStr[0] = L'\0';
+	if (NULL == lpcszStr)
 	{
 		return false;
 	}
 
-	// Convert headers from ASCII to Unicode.
-	MultiByteToWideChar(CP_ACP, 0, lpcszStr, -1, lpwszStr, dwMinSize);
+	int dwMinSize = MultiByteToWideChar(codePage, 0, lpcszStr, -1, NULL, 0);
+	if (dwMinSize <= 0 || (DWORD)dwMinSize > dwSize)
+	{
+		return false;
+	}
+	if (0 == MultiByteToWideChar(codePage, 0, lpcszStr, -1, lpwszStr, dwMinSize))
+	{
+		lpwszStr[0] = L'\0';
+		return false;
+	}
+	lpwszStr[dwSize - 1] = L'\0';
 	return true;
 }
-bool WCharToMByteEx(LPCWSTR lpcwszStr, LPSTR lpszStr, DWORD dwSize)
+
+static bool WCharToMByteWithCP(UINT codePage, LPCWSTR lpcwszStr, LPSTR lpszStr, DWORD dwSize)
 {
-	DWORD dwMinSize;
-	dwMinSize = WideCharToMultiByte(CP_OEMCP, NULL, lpcwszStr, -1, NULL, 0, NULL, FALSE);
-	if (dwSize < dwMinSize)
+	if (NULL == lpszStr || 0 == dwSize)
 	{
 		return false;
 	}
-	WideCharToMultiByte(CP_OEMCP, NULL, lpcwszStr, -1, lpszStr, dwSize, NULL, FALSE);
+	lpszStr[0] = '\0';
+	if (NULL == lpcwszStr)
+	{
+		return false;
+	}
+
+	int dwMinSize = WideCharToMultiByte(codePage, 0, lpcwszStr, -1, NULL, 0, NULL, FALSE);
+	if (dwMinSize <= 0 || (DWORD)dwMinSize > dwSize)
+	{
+		return false;
+	}
+	if (0 == WideCharToMultiByte(codePage, 0, lpcwszStr, -1, lpszStr, dwMinSize, NULL, FALSE))
+	{
+		lpszStr[0] = '\0';
+		return false;
+	}
+	lpszStr[dwSize - 1] = '\0';
 	return true;
+}
+
+bool MByteToWChar(LPCSTR lpcszStr, LPWSTR lpwszStr, DWORD dwSize)
+{
+	if (NULL == lpwszStr || 0 == dwSize)
+	{
+		return false;
+	}
+	lpwszStr[0] = L'\0';
+	if (NULL == lpcszStr)
+	{
+		return false;
+	}
+	// 优先按UTF-8解析；来自第三方库的非UTF-8本地编码文本回退到系统代码页
+	int minSize = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, lpcszStr, -1, NULL, 0);
+	if (minSize > 0 && (DWORD)minSize <= dwSize)
+	{
+		return MByteToWCharWithCP(CP_UTF8, lpcszStr, lpwszStr, dwSize);
+	}
+	return MByteToWCharWithCP(CP_ACP, lpcszStr, lpwszStr, dwSize);
+}
+
+bool MByteToWCharEx(LPCSTR lpcszStr, LPWSTR lpwszStr, DWORD dwSize)
+{
+	return MByteToWChar(lpcszStr, lpwszStr, dwSize);
+}
+
+bool WCharToMByteEx(LPCWSTR lpcwszStr, LPSTR lpszStr, DWORD dwSize)
+{
+	return WCharToMByteWithCP(CP_UTF8, lpcwszStr, lpszStr, dwSize);
+}
+
+bool WCharToMByte(LPCWSTR lpcwszStr, LPSTR lpszStr, DWORD dwSize)
+{
+	return WCharToMByteWithCP(CP_UTF8, lpcwszStr, lpszStr, dwSize);
+}
+
+void SafeStrCopy(char* dst, size_t dstSize, const char* src)
+{
+	if (NULL == dst || 0 == dstSize)
+	{
+		return;
+	}
+	if (NULL == src)
+	{
+		dst[0] = '\0';
+		return;
+	}
+	strncpy_s(dst, dstSize, src, _TRUNCATE);
 }
 
 void GetEditText(char* out, int size, CEdit* pEdt)
 {
-	if (NULL == pEdt || NULL == out)		return;
+	if (NULL == pEdt || NULL == out || size <= 0)		return;
 	wchar_t wszURL[1024] = { 0 };
-	pEdt->GetWindowText(wszURL, sizeof(wszURL));
-	WCharToMByteEx(wszURL, out, size);
+	pEdt->GetWindowText(wszURL, _countof(wszURL));
+	if (!WCharToMByteEx(wszURL, out, (DWORD)size))
+	{
+		out[0] = '\0';
+	}
 }
 
 #define MAX_FRIENDLY_NAME_LENGTH	128
@@ -61,7 +137,6 @@ int listDevices(LOCAL_DEVICE_MAP& list, REFGUID guidValue)
 	IEnumMoniker* pEnum = NULL;
 	int deviceCounter = 0;
 
-
 	HRESULT hr = CoCreateInstance(
 		CLSID_SystemDeviceEnum,
 		NULL,
@@ -69,98 +144,75 @@ int listDevices(LOCAL_DEVICE_MAP& list, REFGUID guidValue)
 		IID_ICreateDevEnum,
 		reinterpret_cast<void**>(&pDevEnum)
 	);
-
-	if (SUCCEEDED(hr))
+	if (FAILED(hr) || NULL == pDevEnum)
 	{
-		hr = pDevEnum->CreateClassEnumerator(guidValue, &pEnum, 0);
-		if (hr == S_OK) {
+		return 0;
+	}
 
-			IMoniker* pMoniker = NULL;
-			while (pEnum->Next(1, &pMoniker, NULL) == S_OK)
+	hr = pDevEnum->CreateClassEnumerator(guidValue, &pEnum, 0);
+	if (hr == S_OK && NULL != pEnum)
+	{
+		IMoniker* pMoniker = NULL;
+		while (pEnum->Next(1, &pMoniker, NULL) == S_OK)
+		{
+			IPropertyBag* pPropBag = NULL;
+			hr = pMoniker->BindToStorage(0, 0, IID_IPropertyBag, (void**)(&pPropBag));
+			if (FAILED(hr) || NULL == pPropBag)
 			{
-				IPropertyBag* pPropBag;
-				hr = pMoniker->BindToStorage(0, 0, IID_IPropertyBag,
-					(void**)(&pPropBag));
-
-				if (FAILED(hr)) {
-					pMoniker->Release();
-					continue; // Skip this one, maybe the next one will work.
-				}
-
-				VARIANT varName;
-				VariantInit(&varName);
-				hr = pPropBag->Read(L"Description", &varName, 0);
-				if (FAILED(hr))
-				{
-					hr = pPropBag->Read(L"FriendlyName", &varName, 0);
-				}
-
-				if (SUCCEEDED(hr))
-				{
-					hr = pPropBag->Read(L"FriendlyName", &varName, 0);
-					//int count = 0;
-					//char tmp[255] = { 0 };
-					//while (varName.bstrVal[count] != 0x00 && count < 255)
-					//{
-					//	tmp[count] = (char)varName.bstrVal[count];
-					//	count++;
-					//}
-
-					MEDIA_PROPERTY_VECTOR	mediaPropertyVector;
-
-					if (guidValue == CLSID_VideoInputDeviceCategory)
-					{
-						//GetResolution(pMoniker, &mediaPropertyVector);
-					}
-					else
-					{
-						LPOLESTR pOleDisplayName = reinterpret_cast<LPOLESTR>(CoTaskMemAlloc(MAX_MONIKER_NAME_LENGTH * 2));
-						if (pOleDisplayName != NULL)
-						{
-							hr = pMoniker->GetDisplayName(NULL, NULL, &pOleDisplayName);
-							if (SUCCEEDED(hr))
-							{
-								// 拷贝设备Moniker名到name.MonikerName
-								wchar_t wszMonikerName[MAX_MONIKER_NAME_LENGTH] = { 0 };
-								StringCchCopy(wszMonikerName, MAX_MONIKER_NAME_LENGTH, pOleDisplayName);
-								//vectorDevices.push_back(name);
-
-								char szMonikerName[MAX_MONIKER_NAME_LENGTH] = { 0 };
-								WCharToMByteEx(wszMonikerName, szMonikerName, sizeof(szMonikerName) / sizeof(szMonikerName[0]));
-
-								mediaPropertyVector.push_back(szMonikerName);
-							}
-							CoTaskMemFree(pOleDisplayName);
-						}
-					}
-
-					char szDeviceName[MAX_FRIENDLY_NAME_LENGTH] = { 0 };
-
-
-					//char* lptstrValue;
-
-					//Value.vt = VT_BSTR;
-					//USES_CONVERSION;
-					LPTSTR lptstrValue = W2T(varName.bstrVal);
-					WCharToMByteEx(lptstrValue, szDeviceName, sizeof(szDeviceName) / sizeof(szDeviceName[0]));
-					//memcpy(szDeviceName, lptstrValue, (int)wcslen(lptstrValue));
-
-					list.insert(LOCAL_DEVICE_MAP::value_type(szDeviceName, mediaPropertyVector));
-				}
-
-				pPropBag->Release();
-				pPropBag = NULL;
 				pMoniker->Release();
-				pMoniker = NULL;
+				continue;
+			}
 
+			VARIANT varName;
+			VariantInit(&varName);
+			hr = pPropBag->Read(L"FriendlyName", &varName, 0);
+			if (FAILED(hr))
+			{
+				hr = pPropBag->Read(L"Description", &varName, 0);
+			}
+
+			if (SUCCEEDED(hr) && varName.vt == VT_BSTR && NULL != varName.bstrVal)
+			{
+				MEDIA_PROPERTY_VECTOR	mediaPropertyVector;
+
+				if (!IsEqualGUID(guidValue, CLSID_VideoInputDeviceCategory))
+				{
+					LPOLESTR pOleDisplayName = NULL;
+					if (SUCCEEDED(pMoniker->GetDisplayName(NULL, NULL, &pOleDisplayName)) && NULL != pOleDisplayName)
+					{
+						wchar_t wszMonikerName[MAX_MONIKER_NAME_LENGTH] = { 0 };
+						wcsncpy_s(wszMonikerName, _countof(wszMonikerName), pOleDisplayName, _TRUNCATE);
+
+						char szMonikerName[MAX_MONIKER_NAME_LENGTH] = { 0 };
+						WCharToMByteEx(wszMonikerName, szMonikerName, _countof(szMonikerName));
+						mediaPropertyVector.push_back(szMonikerName);
+
+						CoTaskMemFree(pOleDisplayName);
+					}
+				}
+
+				char szDeviceName[MAX_FRIENDLY_NAME_LENGTH] = { 0 };
+				WCharToMByteEx(varName.bstrVal, szDeviceName, _countof(szDeviceName));
+				list.insert(LOCAL_DEVICE_MAP::value_type(szDeviceName, mediaPropertyVector));
 				deviceCounter++;
 			}
 
-			pDevEnum->Release();
-			pDevEnum = NULL;
-			pEnum->Release();
-			pEnum = NULL;
+			VariantClear(&varName);
+			pPropBag->Release();
+			pMoniker->Release();
+			pMoniker = NULL;
 		}
+	}
+
+	if (NULL != pEnum)
+	{
+		pEnum->Release();
+		pEnum = NULL;
+	}
+	if (NULL != pDevEnum)
+	{
+		pDevEnum->Release();
+		pDevEnum = NULL;
 	}
 	return deviceCounter;
 }

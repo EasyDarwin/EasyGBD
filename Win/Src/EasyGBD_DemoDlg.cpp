@@ -7,6 +7,7 @@
 #include "EasyGBD_Demo.h"
 #include "EasyGBD_DemoDlg.h"
 #include "afxdialogex.h"
+#include <objbase.h>
 
 #ifdef _DEBUG
 #define new DEBUG_NEW
@@ -61,16 +62,34 @@ CEasyGBDDemoDlg::CEasyGBDDemoDlg(CWnd* pParent /*=nullptr*/)
 	pGBDVideoDlg = NULL;
 
 	InitMutex(&mLogMutex);
+	mLogPostPending = 0;
 	memset(&mGB28181Device, 0x00, sizeof(GB28181_DEVICE_T));
 
 	//memset(&mGB28181DeviceList, 0x00, sizeof(GB28181_DEVICE_LIST_T));
 
 	sourceType = -1;
 	InitMutex(&mutexLocalFrame);
+	InitMutex(&mutexGB28181);
+	memset(localFrameQueue, 0x00, sizeof(localFrameQueue));
+	localFrameQueueHead = 0;
+	localFrameQueueCount = 0;
+	localFrameBufferPool.clear();
+	mFrameEvent = CreateEvent(NULL, FALSE, FALSE, NULL);
 	isPreview = false;
 	streamClientHandle = NULL;
 	pRenderThread = NULL;
+	findLocalKeyframe = false;
 	memset(&localVideoRender, 0x00, sizeof(localVideoRender));
+
+	mPreviewBusy = false;
+	mPreviewOpThread = NULL;
+	mPreviewAction = PREVIEW_ACTION_OPEN;
+	mPreviewSourceType = -1;
+	mPreviewAudioDeviceIndex = -1;
+	memset(mPreviewURL, 0x00, sizeof(mPreviewURL));
+	mPreviewResult = 0;
+	memset(mPreviewError, 0x00, sizeof(mPreviewError));
+	mAudioOpened = false;
 }
 
 void CEasyGBDDemoDlg::DoDataExchange(CDataExchange* pDX)
@@ -87,6 +106,7 @@ BEGIN_MESSAGE_MAP(CEasyGBDDemoDlg, CDialogEx)
 	ON_BN_CLICKED(IDC_BUTTON_SHUTDOWN, &CEasyGBDDemoDlg::OnBnClickedButtonShutdown)
 	ON_BN_CLICKED(IDC_BUTTON_BROWSE, &CEasyGBDDemoDlg::OnBnClickedButtonBrowse)
 	ON_MESSAGE(WM_UPDATE_LOG, OnUpdateLog)
+	ON_MESSAGE(WM_PREVIEW_OP_DONE, OnPreviewOpDone)
 	ON_CBN_SELCHANGE(IDC_COMBO_SOURCE_TYPE, &CEasyGBDDemoDlg::OnCbnSelchangeComboSourceType)
 	ON_BN_CLICKED(IDC_BUTTON_SET_LONG_LAT, &CEasyGBDDemoDlg::OnBnClickedButtonSetLongLat)
 	ON_BN_CLICKED(IDC_MFCBUTTON_BROWSE, &CEasyGBDDemoDlg::OnBnClickedMfcbuttonBrowse)
@@ -96,34 +116,17 @@ END_MESSAGE_MAP()
 
 // CEasyGBDDemoDlg 消息处理程序
 
-bool MByteToWChar(LPCSTR lpcszStr, LPWSTR lpwszStr, DWORD dwSize)
-{
-	// Get the required size of the buffer that receives the Unicode
-	// string.
-	DWORD dwMinSize;
-	dwMinSize = MultiByteToWideChar(CP_ACP, 0, lpcszStr, -1, NULL, 0);
-
-	if (dwSize < dwMinSize)
-	{
-		return false;
-	}
-
-	// Convert headers from ASCII to Unicode.
-	MultiByteToWideChar(CP_ACP, 0, lpcszStr, -1, lpwszStr, dwMinSize);
-	return true;
-}
-
 void SetEditText(char* str, CEdit* pEdt)
 {
-	wchar_t wszText[MAX_PATH] = { 0 };
-	MByteToWChar(str, wszText, sizeof(wszText) / sizeof(wszText[0]));
+	wchar_t wszText[1024] = { 0 };
+	MByteToWChar(str, wszText, _countof(wszText));
 
 	pEdt->SetWindowTextW(wszText);
 }
 void SetEditText(int value, CEdit* pEdt)
 {
-	wchar_t wszText[MAX_PATH] = { 0 };
-	wsprintf(wszText, TEXT("%d"), value);
+	wchar_t wszText[32] = { 0 };
+	_snwprintf_s(wszText, _countof(wszText), _TRUNCATE, TEXT("%d"), value);
 
 	pEdt->SetWindowTextW(wszText);
 }
@@ -224,6 +227,10 @@ BOOL CEasyGBDDemoDlg::OnInitDialog()
 
 	pBtnShutdown = (CButton*)GetDlgItem(IDC_BUTTON_SHUTDOWN);
 	pRichEditLog = (CRichEditCtrl*)GetDlgItem(IDC_RICHEDIT2_LOG);
+	if (NULL != pRichEditLog)
+	{
+		pRichEditLog->LimitText(LOG_MAX_CHARS + 1024);
+	}
 
 	pComboxSourceType = (CComboBox*)GetDlgItem(IDC_COMBO_SOURCE_TYPE);
 	pComboxCameraList = (CComboBox*)GetDlgItem(IDC_COMBO_CAMERA_LIST);
@@ -276,22 +283,19 @@ BOOL CEasyGBDDemoDlg::OnInitDialog()
 	pEdtSourceURL->SetWindowTextW(TEXT("G:/test3.mp4"));
 #endif
 
-	wchar_t wszPath[128] = { 0 };
-	GetModuleFileName(NULL, wszPath, sizeof(wszPath));
-	int nSize = (int)wcslen(wszPath);
-
-	int i = nSize;
-	for (i = nSize; i > 0; i--)
+	wchar_t wszPath[MAX_PATH] = { 0 };
+	GetModuleFileNameW(NULL, wszPath, _countof(wszPath));
+	wchar_t* pLastSlash = wcsrchr(wszPath, L'\\');
+	if (pLastSlash != NULL)
 	{
-		if ((unsigned char)wszPath[i] == '\\')
-		{
-			//wszPath[i] = '\0';
-			break;
-		}
-		wszPath[i] = '\0';
+		*(pLastSlash + 1) = L'\0';
+	}
+	else
+	{
+		wszPath[0] = L'\0';
 	}
 
-	wcscat(wszPath, TEXT("rtsp://"));
+	wcsncat_s(wszPath, _countof(wszPath), TEXT("rtsp://"), _TRUNCATE);
 #ifndef _DEBUG
 	pEdtSourceURL->SetWindowTextW(wszPath);
 #endif
@@ -370,83 +374,91 @@ void CEasyGBDDemoDlg::LoadLocalDevice()
 int Easy_APICALL __EasyStreamClientCallBack(void* _channelPtr, int _frameType, void* pBuf, EASY_FRAME_INFO* _frameInfo)
 {
 	GB28181_CHANNEL_T* pChannel = (GB28181_CHANNEL_T*)_channelPtr;
+	if (NULL == pChannel || NULL == _frameInfo)		return 0;
 	CEasyGBDDemoDlg* pThis = (CEasyGBDDemoDlg*)pChannel->userptr;
+	if (NULL == pThis)		return 0;
 
 	if (_frameType == EASY_SDK_VIDEO_FRAME_FLAG)
 	{
 		//Sleep(33);
 		if (_frameInfo->codec == EASY_SDK_VIDEO_CODEC_RAWVIDEO)
 		{
-			_frameInfo->length = _frameInfo->width * _frameInfo->height * 3 / 2;
-			pThis->ProcessLocalVideoToQueue(pBuf, _frameInfo, 1);		// 将视频帧送入队列
+			EASY_FRAME_INFO frameInfo = *_frameInfo;
+			frameInfo.length = frameInfo.width * frameInfo.height * 3 / 2;
+			pThis->ProcessLocalVideoToQueue(pBuf, &frameInfo, 1);		// 将视频帧送入队列
 		}
 		else {
-			if (pChannel->videoCodec < 1 && (pChannel->mediaInfo.u32AudioCodec > 0 || pChannel->videoFrameNum > 25)
-				|| pChannel->videoCodec != _frameInfo->codec)
+			bool needSetFormat = false;
+			bool sendStatusOn = false;
+			unsigned int videoCodec = 0;
+
+			pThis->LockGB28181();
+			if (pThis->mGB28181Device.isStart)
+			{
+				if ((pChannel->videoCodec < 1 && (pChannel->mediaInfo.u32AudioCodec > 0 || pChannel->videoFrameNum > 25))
+					|| pChannel->videoCodec != (int)_frameInfo->codec)
+				{
+					needSetFormat = true;
+
+					libGB28181Device_SetVideoFormat(pChannel->id, _frameInfo->codec, 0, 0, 0);
+					if (pThis->sourceType == 1)
+					{
+						libGB28181Device_SetAudioFormat(pChannel->id, pChannel->mediaInfo.u32AudioCodec,
+							pChannel->mediaInfo.u32AudioSamplerate,
+							pChannel->mediaInfo.u32AudioChannel > 2 ? 2 : pChannel->mediaInfo.u32AudioChannel,
+							pChannel->mediaInfo.u32AudioBitsPerSample);
+					}
+
+					pChannel->videoCodec = _frameInfo->codec;
+				}
+				pChannel->videoFrameNum++;
+				sendStatusOn = (pChannel->sendStatus == 1);
+				videoCodec = (unsigned int)pChannel->videoCodec;
+			}
+			pThis->UnlockGB28181();
+
+			if (needSetFormat)
 			{
 				pThis->OutputLog("设置视频编码格式: %s\n", _frameInfo->codec == EASY_SDK_VIDEO_CODEC_H264 ? "H264" : "H265");
-
-				libGB28181Device_SetVideoFormat(pChannel->id, _frameInfo->codec, 0, 0, 0);
-				if (pThis->sourceType == 1)
-				{
-					libGB28181Device_SetAudioFormat(pChannel->id, pChannel->mediaInfo.u32AudioCodec,
-						pChannel->mediaInfo.u32AudioSamplerate,
-						pChannel->mediaInfo.u32AudioChannel > 2 ? 2 : pChannel->mediaInfo.u32AudioChannel,
-						pChannel->mediaInfo.u32AudioBitsPerSample);
-				}
-
-				//libGB28181Device_SetAudioFormat(pChannel->id, EASY_SDK_AUDIO_CODEC_AAC,//EASY_SDK_AUDIO_CODEC_G711U,
-				//	pChannel->mediaInfo.u32AudioSamplerate,			
-				//	pChannel->mediaInfo.u32AudioChannel > 2 ? 2 : pChannel->mediaInfo.u32AudioChannel,
-				//	pChannel->mediaInfo.u32AudioBitsPerSample);
-				pChannel->videoCodec = _frameInfo->codec;
 			}
-			pChannel->videoFrameNum++;
 
-			if (pChannel->sendStatus == 1)
+			if (sendStatusOn)
 			{
-				if (pChannel->videoCodec == EASY_SDK_VIDEO_CODEC_H264)
+				unsigned int frameType = _frameInfo->type;
+				if (videoCodec == EASY_SDK_VIDEO_CODEC_H264 && NULL != pBuf && _frameInfo->length >= 5)
 				{
-					char* buf = (char*)pBuf;
+					const unsigned char* buf = (const unsigned char*)pBuf;
+					int nalOffset = -1;
 					if (buf[0] == 0x00 && buf[1] == 0x00 && buf[2] == 0x00 && buf[3] == 0x01)
 					{
-						int v = buf[4] & 0x1f;
-						if (v == 7 || v == 8 || v == 5)
-						{
-							_frameInfo->type = 1;
-						}
-						else
-						{
-							_frameInfo->type = 2;
-						}
+						nalOffset = 4;
 					}
 					else if (buf[0] == 0x00 && buf[1] == 0x00 && buf[2] == 0x01)
 					{
-						int v = buf[3] & 0x1f;
-						if (v == 7 || v == 8 || v == 5)
-						{
-							_frameInfo->type = 1;
-						}
-						else
-						{
-							_frameInfo->type = 2;
-						}
+						nalOffset = 3;
+					}
+					if (nalOffset > 0 && (unsigned int)nalOffset < _frameInfo->length)
+					{
+						int v = buf[nalOffset] & 0x1f;
+						frameType = (v == 7 || v == 8 || v == 5) ? 1 : 2;
 					}
 				}
-				if (_frameInfo->type == 0x01)
+				if (frameType == 0x01)
 				{
-					char* buf = (char*)pBuf;
-					pThis->OutputLog("推送关键帧: %d  Bytes: %02X %02X %02X %02X %02X %02X %02X %02X\n", _frameInfo->length,
-						(unsigned char)buf[0], (unsigned char)buf[1], (unsigned char)buf[2], (unsigned char)buf[3],
-						(unsigned char)buf[4], (unsigned char)buf[5], (unsigned char)buf[6], (unsigned char)buf[7]);
-
-
-					/*pChannel->longitude += 0.1;
-					pChannel->latitude += 0.001;
-					libGB28181Device_SetLotLat(pChannel->id, pChannel->longitude, pChannel->latitude);*/
+					const unsigned char* buf = (const unsigned char*)pBuf;
+					if (NULL != buf && _frameInfo->length >= 8)
+					{
+						pThis->OutputLog("推送关键帧: %d  Bytes: %02X %02X %02X %02X %02X %02X %02X %02X\n", _frameInfo->length,
+							buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7]);
+					}
 				}
 
-				libGB28181Device_AddVideoData(pChannel->id, (char*)pBuf, _frameInfo->length, _frameInfo->type);
+				pThis->LockGB28181();
+				if (pThis->mGB28181Device.isStart && pChannel->sendStatus == 1)
+				{
+					libGB28181Device_AddVideoData(pChannel->id, (char*)pBuf, _frameInfo->length, frameType);
+				}
+				pThis->UnlockGB28181();
 			}
 			if (pThis->sourceType == 1)
 			{
@@ -456,15 +468,17 @@ int Easy_APICALL __EasyStreamClientCallBack(void* _channelPtr, int _frameType, v
 	}
 	else if (_frameType == EASY_SDK_AUDIO_FRAME_FLAG)
 	{
+		pThis->LockGB28181();
 		pChannel->mediaInfo.u32AudioCodec = _frameInfo->codec;
 		pChannel->mediaInfo.u32AudioSamplerate = _frameInfo->sample_rate;
 		pChannel->mediaInfo.u32AudioChannel = _frameInfo->channels;
 		pChannel->mediaInfo.u32AudioBitsPerSample = _frameInfo->bits_per_sample;
 
-		if (pChannel->sendStatus == 1)
+		if (pThis->mGB28181Device.isStart && pChannel->sendStatus == 1)
 		{
 			libGB28181Device_AddAudioData(pChannel->id, _frameInfo->codec, (char*)pBuf, _frameInfo->length, _frameInfo->length);
 		}
+		pThis->UnlockGB28181();
 
 		//if (pChannel->sendStatus == 1)
 		//{
@@ -553,17 +567,20 @@ int Easy_APICALL __EasyStreamClientCallBack(void* _channelPtr, int _frameType, v
 int CALLBACK __AudioDataCallBack(void* userptr, char* pbuf, const int bufsize)
 {
 	GB28181_CHANNEL_T* pChannel = (GB28181_CHANNEL_T*)userptr;
-	printf("%s line[%d] packet size:%d----sendStatus:%d\n", __FUNCTION__, __LINE__, 
-		bufsize, pChannel->sendStatus);
-	if (pChannel->sendStatus == 1) {
-		//CEasyGBDDemoDlg* pThis = (CEasyGBDDemoDlg*)pChannel->userptr;
-		if (pChannel->mediaInfo.u32AudioCodec <= 0)
+	if (NULL == pChannel)		return 0;
+	CEasyGBDDemoDlg* pThis = (CEasyGBDDemoDlg*)pChannel->userptr;
+	if (NULL == pThis)			return 0;
+
+	pThis->LockGB28181();
+	if (pThis->mGB28181Device.isStart && pChannel->sendStatus == 1) {
+		if (pChannel->mediaInfo.u32AudioCodec == 0)
 		{
 			pChannel->mediaInfo.u32AudioCodec = EASY_SDK_AUDIO_CODEC_G711U;
 			libGB28181Device_SetAudioFormat(pChannel->id, EASY_SDK_AUDIO_CODEC_G711U, 8000, 1, 16);
 		}
 		libGB28181Device_AddAudioData(pChannel->id, EASY_SDK_AUDIO_CODEC_G711U, (char*)pbuf, bufsize, bufsize);
 	}
+	pThis->UnlockGB28181();
 	return 0;
 }
 
@@ -577,14 +594,19 @@ void* __LocalVideoRenderThread(void* lpParam)
 	CEasyGBDDemoDlg* pThis = (CEasyGBDDemoDlg*)pThread->userPtr;
 	pThread->flag = THREAD_STATUS_RUNNING;
 
-	while (1)
+	while (pThread->flag != THREAD_STATUS_EXIT)
 	{
-		if (pThread->flag == THREAD_STATUS_EXIT)		break;
-
 		int ret = pThis->ProcessLocalVideoFromQueue(0);
 		if (ret < 0)
 		{
-			Sleep(1);
+			if (NULL != pThis->mFrameEvent)
+			{
+				WaitForSingleObject(pThis->mFrameEvent, 50);
+			}
+			else
+			{
+				Sleep(5);
+			}
 		}
 	}
 
@@ -596,78 +618,94 @@ void* __LocalVideoRenderThread(void* lpParam)
 	return 0;
 }
 
-bool CEasyGBDDemoDlg::OpenSource()
+bool CEasyGBDDemoDlg::PrepareOpenSource(int& sourceTypeOut, char* urlOut, int urlSize, int& audioDeviceIndex, CString& errorMsg)
 {
-	localVideoRender.renderHwnd = pGBDVideoDlg->GetSafeHwnd();
+	sourceTypeOut = -1;
+	audioDeviceIndex = -1;
+	if (NULL == urlOut || urlSize <= 0)
+	{
+		return false;
+	}
+	urlOut[0] = '\0';
+	if (NULL != pGBDVideoDlg)
+	{
+		localVideoRender.renderHwnd = pGBDVideoDlg->GetSafeHwnd();
+	}
 
-	int nIndex = pComboxSourceType->GetCurSel();
-	sourceType = nIndex;
-	char szURL[1024] = { 0 };
-	mGB28181Device.pChannel.userptr = this;
+	int nIndex = (NULL != pComboxSourceType) ? pComboxSourceType->GetCurSel() : -1;
 	if (nIndex == 0)
 	{
 		if (pComboxCameraList->GetCount() < 1 || pComboxAudioList->GetCount() < 1)
 		{
-			MessageBox(TEXT("没有找到视频或音频采集设备"));
+			errorMsg = TEXT("没有找到视频或音频采集设备");
 			return false;
 		}
 
 		if (pComboxCameraList->GetCurSel() < 0 || pComboxAudioList->GetCurSel() < 0)
 		{
-			MessageBox(TEXT("请选择视频和音频采集设备"));
+			errorMsg = TEXT("请选择视频和音频采集设备");
 			return false;
 		}
 
-		// video=
-		wchar_t wszURL[1024] = { 0 };
-		pComboxCameraList->GetWindowText(wszURL, sizeof(wszURL) / sizeof(wchar_t));
-		WCharToMByteEx(wszURL, szURL, sizeof(szURL) / sizeof(szURL[0]));
-
-		if (0 != strcmp(szURL, "\0"))
+		wchar_t wszCamera[1024] = { 0 };
+		pComboxCameraList->GetWindowText(wszCamera, _countof(wszCamera));
+		char szCamera[980] = { 0 };
+		if (!WCharToMByteEx(wszCamera, szCamera, _countof(szCamera)) || '\0' == szCamera[0])
 		{
-			memset(szURL, 0x00, sizeof(szURL));
-			strcpy(szURL, "video=");
-			WCharToMByteEx(wszURL, szURL + 6, (sizeof(szURL) - 6) / sizeof(szURL[0]));
+			errorMsg = TEXT("请选择有效的视频采集设备");
+			return false;
 		}
-
-
-		if (0 != strcmp(szURL, "\0"))
-		{
-			int audioDeviceIndex = pComboxAudioList->GetCurSel();
-			int openDeviceRet = libAudioCapturer_OpenAudioCaptureDevice(audioDeviceIndex);
-			if (openDeviceRet == 0)
-			{
-				int samplerate = 8000;			// 采样率
-				int bitPerSamples = 16;			// 采样精度
-				int channels = 1;				// 通道数
-				int pcm_buf_size_per_sec = samplerate * bitPerSamples * channels / 8;			// 每秒数据量		比如8000*16*1/8=16000
-				int pcm_buf_size_per_ms = pcm_buf_size_per_sec / 1000;							// 每毫秒数据量		16000/1000=16
-				int interval_ms = 20;															// 间隔20毫秒
-				int bytes_per_20ms = pcm_buf_size_per_ms * interval_ms;							// 每20毫秒数据量
-
-				unsigned int audioCodec = AUDIO_CODEC_ID_MULAW;
-				
-				libAudioCapturer_StartAudioCapture(audioCodec, bytes_per_20ms,
-					samplerate, bitPerSamples, channels, __AudioDataCallBack, &mGB28181Device.pChannel);
-
-				libGB28181Device_SetAudioFormat(mGB28181Device.pChannel.id, EASY_SDK_AUDIO_CODEC_G711U, 8000, 1, 16);
-
-			}
-		}
+		_snprintf_s(urlOut, (size_t)urlSize, _TRUNCATE, "video=%s", szCamera);
+		audioDeviceIndex = pComboxAudioList->GetCurSel();
 	}
-	else if (nIndex > 2)
+	else if (nIndex > 2 || nIndex < 0)
 	{
-		MessageBox(TEXT("选择类型错误"));
+		errorMsg = TEXT("选择类型错误");
 		return false;
 	}
-	else {
-		GetEditText(szURL, sizeof(szURL) / sizeof(szURL[0]), pEdtSourceURL);
+	else
+	{
+		GetEditText(urlOut, urlSize, pEdtSourceURL);
 
-		if (0 == strcmp(szURL, "\0") || (int)strlen(szURL) < 16)
+		if ('\0' == urlOut[0] || (int)strlen(urlOut) < 16)
 		{
-			MessageBox(TEXT("请输入有效的流地址"));
-			pEdtSourceURL->SetFocus();
+			errorMsg = TEXT("请输入有效的流地址");
+			if (NULL != pEdtSourceURL)	pEdtSourceURL->SetFocus();
+			urlOut[0] = '\0';
 			return false;
+		}
+	}
+
+	sourceTypeOut = nIndex;
+	return true;
+}
+
+bool CEasyGBDDemoDlg::OpenSourceInternal(int nIndex, const char* szURL, int audioDeviceIndex)
+{
+	sourceType = nIndex;
+	mGB28181Device.pChannel.userptr = this;
+
+	if (nIndex == 0 && NULL != szURL && '\0' != szURL[0])
+	{
+		int openDeviceRet = libAudioCapturer_OpenAudioCaptureDevice(audioDeviceIndex);
+		if (openDeviceRet == 0)
+		{
+			mAudioOpened = true;
+
+			int samplerate = 8000;			// 采样率
+			int bitPerSamples = 16;			// 采样精度
+			int channels = 1;				// 通道数
+			int pcm_buf_size_per_sec = samplerate * bitPerSamples * channels / 8;			// 每秒数据量		比如8000*16*1/8=16000
+			int pcm_buf_size_per_ms = pcm_buf_size_per_sec / 1000;							// 每毫秒数据量		16000/1000=16
+			int interval_ms = 20;															// 间隔20毫秒
+			int bytes_per_20ms = pcm_buf_size_per_ms * interval_ms;							// 每20毫秒数据量
+
+			unsigned int audioCodec = AUDIO_CODEC_ID_MULAW;
+
+			libAudioCapturer_StartAudioCapture(audioCodec, bytes_per_20ms,
+				samplerate, bitPerSamples, channels, __AudioDataCallBack, &mGB28181Device.pChannel);
+
+			libGB28181Device_SetAudioFormat(mGB28181Device.pChannel.id, EASY_SDK_AUDIO_CODEC_G711U, 8000, 1, 16);
 		}
 	}
 
@@ -675,26 +713,50 @@ bool CEasyGBDDemoDlg::OpenSource()
 	if (streamClientHandle == NULL)
 	{
 		EasyStreamClient_Init(&streamClientHandle, 0);
-		if (NULL != streamClientHandle)
+		if (NULL == streamClientHandle)
 		{
-			EasyStreamClient_SetAudioEnable(streamClientHandle, 1);
-			if (nIndex == 1)
-			{
-				EasyStreamClient_SetAudioOutFormat(streamClientHandle, EASY_SDK_AUDIO_CODEC_G711U, 8000, 1);
-			}
-
-			EasyStreamClient_SetCallback(streamClientHandle, __EasyStreamClientCallBack);
-			
-			EasyStreamClient_OpenStream(streamClientHandle, szURL, EASY_RTP_OVER_TCP, &mGB28181Device.pChannel, 1000, 20, 1);
+			return false;
 		}
+
+		EasyStreamClient_SetAudioEnable(streamClientHandle, 1);
+		if (nIndex == 1)
+		{
+			EasyStreamClient_SetAudioOutFormat(streamClientHandle, EASY_SDK_AUDIO_CODEC_G711U, 8000, 1);
+		}
+
+		EasyStreamClient_SetCallback(streamClientHandle, __EasyStreamClientCallBack);
+		EasyStreamClient_OpenStream(streamClientHandle, (char*)szURL, EASY_RTP_OVER_TCP, &mGB28181Device.pChannel, 1000, 20, 1);
 	}
 	// render
 	if (NULL == pRenderThread)
 	{
 		CreateOSThread(&pRenderThread, __VideoRenderThread, this, 0);
 	}
-	pComboxSourceType->EnableWindow(FALSE);
 	return true;
+}
+
+bool CEasyGBDDemoDlg::OpenSource()
+{
+	int nIndex = -1;
+	int audioDeviceIndex = -1;
+	char szURL[1024] = { 0 };
+	CString errorMsg;
+	if (!PrepareOpenSource(nIndex, szURL, sizeof(szURL), audioDeviceIndex, errorMsg))
+	{
+		if (!errorMsg.IsEmpty())
+		{
+			MessageBox(errorMsg);
+		}
+		return false;
+	}
+
+	bool ok = OpenSourceInternal(nIndex, szURL, audioDeviceIndex);
+	if (!ok)
+	{
+		CloseSource();
+		sourceType = -1;
+	}
+	return ok;
 }
 
 bool CEasyGBDDemoDlg::CloseSource()
@@ -703,30 +765,130 @@ bool CEasyGBDDemoDlg::CloseSource()
 	{
 		EasyStreamClient_Deinit(streamClientHandle);
 		streamClientHandle = NULL;
+	}
 
-#if 1
+	if (mAudioOpened)
+	{
 		libAudioCapturer_StopAudioCapture();
 		libAudioCapturer_CloseAudioCaptureDevice();
-#endif
-
-		if (pRenderThread)
-		{
-			DeleteOSThread(&pRenderThread);
-			pRenderThread = NULL;
-		}
-		if (localVideoRender.transcodeHandle)
-		{
-			TransCode_Release(&localVideoRender.transcodeHandle);
-			localVideoRender.transcodeHandle = NULL;
-		}
-		if (localVideoRender.d3dHandle)
-		{
-			D3D_Release(&localVideoRender.d3dHandle);
-			localVideoRender.d3dHandle = NULL;
-		}
-		sourceType = -1;
+		mAudioOpened = false;
 	}
+
+	if (pRenderThread)
+	{
+		if (NULL != mFrameEvent)
+		{
+			SetEvent(mFrameEvent);
+		}
+		DeleteOSThread(&pRenderThread);
+		pRenderThread = NULL;
+	}
+	if (localVideoRender.transcodeHandle)
+	{
+		TransCode_Release(&localVideoRender.transcodeHandle);
+		localVideoRender.transcodeHandle = NULL;
+	}
+	if (localVideoRender.d3dHandle)
+	{
+		D3D_Release(&localVideoRender.d3dHandle);
+		localVideoRender.d3dHandle = NULL;
+	}
+	sourceType = -1;
 	return true;
+}
+
+void CEasyGBDDemoDlg::StartPreviewOperation(int action)
+{
+	if (mPreviewBusy)
+	{
+		return;
+	}
+
+	mPreviewAction = action;
+	mPreviewResult = 0;
+	mPreviewError[0] = '\0';
+	mPreviewBusy = true;
+
+	if (NULL != pMfcBtnPreview)
+	{
+		pMfcBtnPreview->EnableWindow(FALSE);
+		pMfcBtnPreview->SetWindowTextW(action == PREVIEW_ACTION_OPEN ? TEXT("开启中...") : TEXT("关闭中..."));
+	}
+	if (NULL != pMfcBtnStartup)
+	{
+		pMfcBtnStartup->EnableWindow(FALSE);
+	}
+	if (action == PREVIEW_ACTION_OPEN)
+	{
+		if (NULL != pComboxSourceType)	pComboxSourceType->EnableWindow(FALSE);
+		OutputLog("正在开启预览...\n");
+	}
+	else
+	{
+		OutputLog("正在关闭预览...\n");
+	}
+
+	mPreviewOpThread = CreateThread(NULL, 0, PreviewOpThreadProc, this, 0, NULL);
+	if (NULL == mPreviewOpThread)
+	{
+		mPreviewBusy = false;
+		if (action == PREVIEW_ACTION_OPEN)
+		{
+			if (NULL != pComboxSourceType)	pComboxSourceType->EnableWindow(TRUE);
+			sourceType = -1;
+		}
+		if (NULL != pMfcBtnPreview)
+		{
+			pMfcBtnPreview->EnableWindow(TRUE);
+			pMfcBtnPreview->SetWindowTextW(isPreview ? TEXT("关闭预览") : TEXT("开启预览"));
+		}
+		if (NULL != pMfcBtnStartup)
+		{
+			pMfcBtnStartup->EnableWindow(TRUE);
+		}
+		MessageBox(TEXT("创建预览操作线程失败"));
+	}
+}
+
+DWORD WINAPI CEasyGBDDemoDlg::PreviewOpThreadProc(void* lpParam)
+{
+	CEasyGBDDemoDlg* pThis = (CEasyGBDDemoDlg*)lpParam;
+	if (NULL == pThis)
+	{
+		return 0;
+	}
+
+	// 采集库/解码库可能使用COM，保持与原UI线程一致的初始化环境
+	HRESULT hrCo = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+
+	if (pThis->mPreviewAction == PREVIEW_ACTION_OPEN)
+	{
+		bool ok = pThis->OpenSourceInternal(pThis->mPreviewSourceType, pThis->mPreviewURL, pThis->mPreviewAudioDeviceIndex);
+		if (!ok)
+		{
+			pThis->CloseSource();
+			pThis->sourceType = -1;
+			pThis->mPreviewResult = -1;
+			SafeStrCopy(pThis->mPreviewError, sizeof(pThis->mPreviewError), "打开视频源失败");
+		}
+		else
+		{
+			pThis->mPreviewResult = 0;
+		}
+	}
+	else
+	{
+		pThis->CloseSource();
+		pThis->mPreviewResult = 0;
+	}
+
+	if (SUCCEEDED(hrCo))
+	{
+		CoUninitialize();
+	}
+
+	pThis->PostMessage(WM_PREVIEW_OP_DONE);
+	return 0;
 }
 
 void CEasyGBDDemoDlg::OnSysCommand(UINT nID, LPARAM lParam)
@@ -780,21 +942,13 @@ HCURSOR CEasyGBDDemoDlg::OnQueryDragIcon()
 
 
 
-bool WCharToMByte(LPCWSTR lpcwszStr, LPSTR lpszStr, DWORD dwSize)
-{
-	DWORD dwMinSize;
-	dwMinSize = WideCharToMultiByte(CP_UTF8, NULL, lpcwszStr, -1, NULL, 0, NULL, FALSE);
-	if (dwSize < dwMinSize)
-	{
-		return false;
-	}
-	WideCharToMultiByte(CP_UTF8, NULL, lpcwszStr, -1, lpszStr, dwSize, NULL, FALSE);
-	return true;
-}
-
 void CEasyGBDDemoDlg::OnBnClickedButtonStart()
 {
 	// TODO: 在此添加控件通知处理程序代码
+	if (mPreviewBusy)
+	{
+		return;
+	}
 	if (!isPreview)
 	{
 		MessageBox(TEXT("请先开启预览！"));
@@ -803,60 +957,60 @@ void CEasyGBDDemoDlg::OnBnClickedButtonStart()
 
 	wchar_t wszServerSipId[32] = { 0 };
 	char szServerSipId[32] = { 0 };
-	pEdtServerSipID->GetWindowTextW(wszServerSipId, sizeof(wszServerSipId));
-	WCharToMByte(wszServerSipId, szServerSipId, sizeof(szServerSipId) / sizeof(szServerSipId[0]));
+	pEdtServerSipID->GetWindowTextW(wszServerSipId, _countof(wszServerSipId));
+	WCharToMByte(wszServerSipId, szServerSipId, _countof(szServerSipId));
 
-	wchar_t wszServerIP[32] = { 0 };
-	char szServerIP[32] = { 0 };
-	pEdtServerIP->GetWindowTextW(wszServerIP, sizeof(wszServerIP));
-	WCharToMByte(wszServerIP, szServerIP, sizeof(szServerIP) / sizeof(szServerIP[0]));
+	wchar_t wszServerIP[64] = { 0 };
+	char szServerIP[64] = { 0 };
+	pEdtServerIP->GetWindowTextW(wszServerIP, _countof(wszServerIP));
+	WCharToMByte(wszServerIP, szServerIP, _countof(szServerIP));
 
 	wchar_t wszServerPort[16] = { 0 };
 	char szServerPort[16] = { 0 };
-	pEdtServerPort->GetWindowTextW(wszServerPort, sizeof(wszServerPort));
-	WCharToMByte(wszServerPort, szServerPort, sizeof(szServerPort) / sizeof(szServerPort[0]));
+	pEdtServerPort->GetWindowTextW(wszServerPort, _countof(wszServerPort));
+	WCharToMByte(wszServerPort, szServerPort, _countof(szServerPort));
 
 	wchar_t wszRegExpire[16] = { 0 };
 	char szRegExpire[16] = { 0 };
-	pEdtRegExpire->GetWindowTextW(wszRegExpire, sizeof(wszRegExpire));
-	WCharToMByte(wszRegExpire, szRegExpire, sizeof(szRegExpire) / sizeof(szRegExpire[0]));
+	pEdtRegExpire->GetWindowTextW(wszRegExpire, _countof(wszRegExpire));
+	WCharToMByte(wszRegExpire, szRegExpire, _countof(szRegExpire));
 
 	wchar_t wszHeartbeatCount[16] = { 0 };
 	char szHeartbeatCount[16] = { 0 };
-	pEdtHeartbeatCount->GetWindowTextW(wszHeartbeatCount, sizeof(wszHeartbeatCount));
-	WCharToMByte(wszHeartbeatCount, szHeartbeatCount, sizeof(szHeartbeatCount) / sizeof(szHeartbeatCount[0]));
+	pEdtHeartbeatCount->GetWindowTextW(wszHeartbeatCount, _countof(wszHeartbeatCount));
+	WCharToMByte(wszHeartbeatCount, szHeartbeatCount, _countof(szHeartbeatCount));
 
 	wchar_t wszHeartbeatInterval[16] = { 0 };
 	char szHeartbeatInterval[16] = { 0 };
-	pEdtHeartbeatInterval->GetWindowTextW(wszHeartbeatInterval, sizeof(wszHeartbeatInterval));
-	WCharToMByte(wszHeartbeatInterval, szHeartbeatInterval, sizeof(szHeartbeatInterval) / sizeof(szHeartbeatInterval[0]));
+	pEdtHeartbeatInterval->GetWindowTextW(wszHeartbeatInterval, _countof(wszHeartbeatInterval));
+	WCharToMByte(wszHeartbeatInterval, szHeartbeatInterval, _countof(szHeartbeatInterval));
 
 	int protocol = pComboxProtocol->GetCurSel();
 
 	wchar_t wszPassword[32] = { 0 };
 	char szPassword[32] = { 0 };
-	pEdtPassword->GetWindowTextW(wszPassword, sizeof(wszPassword));
-	WCharToMByte(wszPassword, szPassword, sizeof(szPassword) / sizeof(szPassword[0]));
+	pEdtPassword->GetWindowTextW(wszPassword, _countof(wszPassword));
+	WCharToMByte(wszPassword, szPassword, _countof(szPassword));
 
 	wchar_t wszLocalSipID[32] = { 0 };
 	char szLocalSipID[32] = { 0 };
-	pEdtLocalSipID->GetWindowTextW(wszLocalSipID, sizeof(wszLocalSipID));
-	WCharToMByte(wszLocalSipID, szLocalSipID, sizeof(szLocalSipID) / sizeof(szLocalSipID[0]));
+	pEdtLocalSipID->GetWindowTextW(wszLocalSipID, _countof(wszLocalSipID));
+	WCharToMByte(wszLocalSipID, szLocalSipID, _countof(szLocalSipID));
 
 	wchar_t wszLocalPort[16] = { 0 };
 	char szLocalPort[16] = { 0 };
-	pEdtLocalPort->GetWindowTextW(wszLocalPort, sizeof(wszLocalPort));
-	WCharToMByte(wszLocalPort, szLocalPort, sizeof(szLocalPort) / sizeof(szLocalPort[0]));
+	pEdtLocalPort->GetWindowTextW(wszLocalPort, _countof(wszLocalPort));
+	WCharToMByte(wszLocalPort, szLocalPort, _countof(szLocalPort));
 
 	wchar_t wszDeviceName[128] = { 0 };
 	char szDeviceName[128] = { 0 };
-	pEdtDeviceName->GetWindowTextW(wszDeviceName, sizeof(wszDeviceName));
-	WCharToMByte(wszDeviceName, szDeviceName, sizeof(szDeviceName) / sizeof(szDeviceName[0]));
+	pEdtDeviceName->GetWindowTextW(wszDeviceName, _countof(wszDeviceName));
+	WCharToMByte(wszDeviceName, szDeviceName, _countof(szDeviceName));
 
 	wchar_t wszSourceURL[1024] = { 0 };
 	char szSourceURL[1024] = { 0 };
-	pEdtSourceURL->GetWindowTextW(wszSourceURL, sizeof(wszSourceURL));
-	WCharToMByte(wszSourceURL, szSourceURL, sizeof(szSourceURL) / sizeof(szSourceURL[0]));
+	pEdtSourceURL->GetWindowTextW(wszSourceURL, _countof(wszSourceURL));
+	WCharToMByte(wszSourceURL, szSourceURL, _countof(szSourceURL));
 
 	if (!mGB28181Device.isStart)
 	{
@@ -864,25 +1018,25 @@ void CEasyGBDDemoDlg::OnBnClickedButtonStart()
 		XmlConfig	cfg;
 		XML_CONFIG_T	config;
 		memset(&config, 0x00, sizeof(config));
-		strcpy(config.serverSipID, szServerSipId);
+		SafeStrCopy(config.serverSipID, sizeof(config.serverSipID), szServerSipId);
 		wchar_t wszServerSipSerial[16] = { 0 };
-		pEdtServerSipDomain->GetWindowTextW(wszServerSipSerial, sizeof(wszServerSipSerial));
-		WCharToMByte(wszServerSipSerial, config.serverDomain, sizeof(config.serverDomain) / sizeof(config.serverDomain[0]));
-		strcpy(config.serverIP, szServerIP);
+		pEdtServerSipDomain->GetWindowTextW(wszServerSipSerial, _countof(wszServerSipSerial));
+		WCharToMByte(wszServerSipSerial, config.serverDomain, _countof(config.serverDomain));
+		SafeStrCopy(config.serverIP, sizeof(config.serverIP), szServerIP);
 		config.serverSipPort = atoi(szServerPort);
 		config.registerExpire = atoi(szRegExpire);
 		config.heartbeatCount = atoi(szHeartbeatCount);
 		config.heartbeatInterval = atoi(szHeartbeatInterval);
-		strcpy(config.protocol, protocol == 0 ? "UDP": "TCP");
-		strcpy(config.password, szPassword);
-		strcpy(config.localSipID, szLocalSipID);
+		SafeStrCopy(config.protocol, sizeof(config.protocol), protocol == 0 ? "UDP" : "TCP");
+		SafeStrCopy(config.password, sizeof(config.password), szPassword);
+		SafeStrCopy(config.localSipID, sizeof(config.localSipID), szLocalSipID);
 		config.localPort = atoi(szLocalPort);
-		strcpy(config.deviceName, szDeviceName);
-		strcpy(config.sourcePath, szSourceURL);
+		SafeStrCopy(config.deviceName, sizeof(config.deviceName), szDeviceName);
+		SafeStrCopy(config.sourcePath, sizeof(config.sourcePath), szSourceURL);
 
 		wchar_t wszChannelID[32] = { 0 };
-		pEdtChannel->GetWindowTextW(wszChannelID, sizeof(wszChannelID));
-		WCharToMByte(wszChannelID, config.channels.cid, sizeof(config.channels.cid) / sizeof(config.channels.cid[0]));
+		pEdtChannel->GetWindowTextW(wszChannelID, _countof(wszChannelID));
+		WCharToMByte(wszChannelID, config.channels.cid, _countof(config.channels.cid));
 
 		cfg.SaveConfig(SERVER_CONFIG_FILENAME, &config);
 
@@ -907,6 +1061,10 @@ void CEasyGBDDemoDlg::OnBnClickedButtonStart()
 
 void CEasyGBDDemoDlg::OnBnClickedButtonShutdown()
 {
+	if (mPreviewBusy)
+	{
+		return;
+	}
 	Shutdown();
 
 	/*pBtnStartup->EnableWindow(TRUE);
@@ -929,7 +1087,14 @@ int CEasyGBDDemoDlg::OutputLog(char* szFormat, ...)
 	mLogVector.push_back(pbuf);
 	UnlockLogMutex();
 
-	PostMessage(WM_UPDATE_LOG);
+	// 合并日志刷新通知，避免高频日志造成窗口消息队列堆积
+	if (0 == InterlockedExchange(&mLogPostPending, 1))
+	{
+		if (!PostMessage(WM_UPDATE_LOG))
+		{
+			InterlockedExchange(&mLogPostPending, 0);
+		}
+	}
 
 	return 0;
 }
@@ -943,21 +1108,52 @@ LRESULT CEasyGBDDemoDlg::OnUpdateLog(WPARAM, LPARAM)
 
 void CEasyGBDDemoDlg::OutputLog2UI()
 {
+	InterlockedExchange(&mLogPostPending, 0);
+
+	// 锁内仅交换日志容器，UI 操作放到锁外批量执行
+	LOG_VECTOR logs;
 	LockLogMutex();
-	LOG_VECTOR::iterator it = mLogVector.begin();
-	while (it != mLogVector.end())
+	logs.swap(mLogVector);
+	UnlockLogMutex();
+
+	if (logs.empty() || NULL == pRichEditLog)
+	{
+		return;
+	}
+
+	CStringW text;
+	for (LOG_VECTOR::iterator it = logs.begin(); it != logs.end(); ++it)
 	{
 		wchar_t wszBuf[1024] = { 0 };
-		MByteToWChar(it->data(), wszBuf, sizeof(wszBuf) / sizeof(wszBuf[0]));
-
-		pRichEditLog->SetSel(-1, -1);
-		pRichEditLog->ReplaceSel(wszBuf);
-
-		mLogVector.erase(it);
-		it = mLogVector.begin();
-		if (it == mLogVector.end())		break;
+		if (MByteToWChar(it->c_str(), wszBuf, _countof(wszBuf)))
+		{
+			text += wszBuf;
+		}
 	}
-	UnlockLogMutex();
+	if (text.IsEmpty())
+	{
+		return;
+	}
+
+	// 单批日志超过上限时仅保留最后部分
+	if (text.GetLength() > LOG_MAX_CHARS)
+	{
+		text = text.Right(LOG_MAX_CHARS);
+	}
+
+	// 追加前先裁剪最早的内容，保证 UI 中文本长度有上限
+	int curLen = pRichEditLog->GetWindowTextLength();
+	int removeChars = curLen + text.GetLength() - LOG_MAX_CHARS;
+	if (removeChars > 0 && curLen > 0)
+	{
+		if (removeChars > curLen)	removeChars = curLen;
+		pRichEditLog->SetSel(0, removeChars);
+		pRichEditLog->ReplaceSel(TEXT(""));
+	}
+
+	pRichEditLog->SetSel(-1, -1);
+	pRichEditLog->ReplaceSel(text);
+	pRichEditLog->SetSel(-1, -1);
 }
 
 
@@ -972,6 +1168,7 @@ int CALLBACK __GB28181DeviceCALLBACK(void* userPtr, void* recordPtr, int channel
 	if (NULL == pChannel)		return 0;
 
 	CEasyGBDDemoDlg* pThis = (CEasyGBDDemoDlg*)pChannel->userptr;
+	if (NULL == pThis)		return 0;
 
 	if (GB28181_DEVICE_EVENT_CONNECTING == eventType)
 	{
@@ -998,12 +1195,16 @@ int CALLBACK __GB28181DeviceCALLBACK(void* userPtr, void* recordPtr, int channel
 	else if (GB28181_DEVICE_EVENT_START_AUDIO_VIDEO == eventType)
 	{
 		pThis->OutputLog("GB/T28181 请求视频.  ID: %s\n", eventParams);
+		pThis->LockGB28181();
 		pChannel->sendStatus = 1;
+		pThis->UnlockGB28181();
 	}
 	else if (GB28181_DEVICE_EVENT_STOP_AUDIO_VIDEO == eventType)
 	{
 		pThis->OutputLog("GB/T28181 停止视频.  ID: %s\n", eventParams);
+		pThis->LockGB28181();
 		pChannel->sendStatus = 0;
+		pThis->UnlockGB28181();
 	}
 	else if (GB28181_DEVICE_EVENT_TALK_AUDIO_DATA == eventType)
 	{
@@ -1043,103 +1244,83 @@ int		CEasyGBDDemoDlg::Startup(const char* serverSIPId, const char* serverSIPDoma
 {
 	int ret = 0;
 
+	OutputLog("启动中...\n");
+	if (!mGB28181Device.isStart)
+	{
+		// 每次启动复位通道运行状态，保留回调上下文指针
+		LockGB28181();
+		mGB28181Device.pChannel.userptr = this;
+		mGB28181Device.pChannel.id = 0;
+		mGB28181Device.pChannel.sendStatus = 0;
+		mGB28181Device.pChannel.videoCodec = 0;
+		mGB28181Device.pChannel.videoFrameNum = 0;
+		memset(&mGB28181Device.pChannel.mediaInfo, 0x00, sizeof(EASY_MEDIA_INFO_T));
+		mGB28181Device.pChannel.longitude = 121.29;
+		mGB28181Device.pChannel.latitude = 31.14;
+		UnlockGB28181();
+
+		GB28181_DEVICE_INFO_T   gb28181DeviceInfo;
+		memset(&gb28181DeviceInfo, 0x00, sizeof(GB28181_DEVICE_INFO_T));
+		SafeStrCopy(gb28181DeviceInfo.device_name, sizeof(gb28181DeviceInfo.device_name), deviceName);
+
+		gb28181DeviceInfo.version = 0;
+		SafeStrCopy(gb28181DeviceInfo.server_id, sizeof(gb28181DeviceInfo.server_id), serverSIPId);
+		SafeStrCopy(gb28181DeviceInfo.server_domain, sizeof(gb28181DeviceInfo.server_domain), serverSIPDomain);
+		SafeStrCopy(gb28181DeviceInfo.server_ip, sizeof(gb28181DeviceInfo.server_ip), serverIP);
+		gb28181DeviceInfo.server_port = serverPort;
+		gb28181DeviceInfo.reg_expires = reg_expires;
+		gb28181DeviceInfo.heartbeat_count = heartbeatCount;
+		gb28181DeviceInfo.heartbeat_interval = heartbeatInterval;
+		gb28181DeviceInfo.protocol = protocol; //0 - udp; 1 - tcp
+		gb28181DeviceInfo.media_protocol = protocol;
+		SafeStrCopy(gb28181DeviceInfo.password, sizeof(gb28181DeviceInfo.password), password);
+		gb28181DeviceInfo.log_enable = 1;         // log enable flag
+		gb28181DeviceInfo.log_level = 0;          // log level(0:TRACE,1:DEBUG,2:INFO,3:WARNING,4:ERROR,5:FATAL)
+
+		SafeStrCopy(gb28181DeviceInfo.device_id, sizeof(gb28181DeviceInfo.device_id), localSIPId);
+		gb28181DeviceInfo.localSipPort = localPort;
+
+		gb28181DeviceInfo.channel_nums = 1;
+		int i = 0;
+		SafeStrCopy(gb28181DeviceInfo.channel[i].id, sizeof(gb28181DeviceInfo.channel[i].id), channels->cid);
+		SafeStrCopy(gb28181DeviceInfo.channel[i].name, sizeof(gb28181DeviceInfo.channel[i].name), "EasyIPC");
+		SafeStrCopy(gb28181DeviceInfo.channel[i].model, sizeof(gb28181DeviceInfo.channel[i].model), "EasyGBD");
+		_snprintf_s(gb28181DeviceInfo.channel[i].owner, sizeof(gb28181DeviceInfo.channel[i].owner), _TRUNCATE, "Owner %02d", i + 1);
+		SafeStrCopy(gb28181DeviceInfo.channel[i].manufacturer, sizeof(gb28181DeviceInfo.channel[i].manufacturer), "TSINGSEE");
+
+		int createRet = libGB28181Device_Create(&gb28181DeviceInfo/*为NULL则表示从当前目录下读取config.xml*/, __GB28181DeviceCALLBACK, (void*)&mGB28181Device);
+		if (0 != createRet)
+		{
+			OutputLog("创建GB28181设备失败: %d\n", createRet);
+			mGB28181Device.isStart = false;
+			return -998;
+		}
+
+		LockGB28181();
+		mGB28181Device.isStart = true;
+		UnlockGB28181();
+
+		if (sourceType < 0)
+		{
+			if (!OpenSource())
+			{
+				LockGB28181();
+				mGB28181Device.isStart = false;
+				UnlockGB28181();
+				libGB28181Device_Release();
+				sourceType = -1;
+				return -999;
+			}
+		}
+
+		OutputLog("已启动..\n");
+	}
+	else
+	{
 		OutputLog("启动中...\n");
-		if (!mGB28181Device.isStart)
-		{
-			mGB28181Device.isStart = true;
-				mGB28181Device.pChannel.id = 0;
-				//mGB28181Device.pChannel.userptr = this;
-				//strcpy(mGB28181Device.pChannel[i].sourceURL, sourceURL);// "rtsp://admin:admin12345@192.168.6.41");
-
-
-				mGB28181Device.pChannel.longitude = 121.29;
-				mGB28181Device.pChannel.latitude = 31.14;
-
-				if (sourceType < 0)
-				{
-					if (!OpenSource())
-					{
-						mGB28181Device.isStart = false;
-						sourceType = -1;
-						return -999;
-					}
-				}
-
-			GB28181_DEVICE_INFO_T   gb28181DeviceInfo;
-			memset(&gb28181DeviceInfo, 0x00, sizeof(GB28181_DEVICE_INFO_T));
-			strcpy(gb28181DeviceInfo.device_name, deviceName);
-
-			gb28181DeviceInfo.version = 0;
-			strcpy(gb28181DeviceInfo.server_id, serverSIPId);
-			//wchar_t wszServerSipSerial[16] = { 0 };
-			//char szServerSipSerial[16] = { 0 };
-			//pEdtServerSipDomain->GetWindowTextW(wszServerSipSerial, sizeof(wszServerSipSerial));
-			//WCharToMByte(wszServerSipSerial, szServerSipSerial, sizeof(szServerSipSerial) / sizeof(szServerSipSerial[0]));
-			//memcpy(gb28181DeviceInfo.server_domain, szServerSipSerial, sizeof(szServerSipSerial) / sizeof(szServerSipSerial[0]));
-			//memcpy(gb28181DeviceInfo.server_domain, gb28181DeviceInfo.server_id, 10);
-			strcpy(gb28181DeviceInfo.server_domain, serverSIPDomain);
-			strcpy(gb28181DeviceInfo.server_ip, serverIP);
-			gb28181DeviceInfo.server_port = serverPort;
-			gb28181DeviceInfo.reg_expires = reg_expires;
-			gb28181DeviceInfo.heartbeat_count = heartbeatCount;
-			gb28181DeviceInfo.heartbeat_interval = heartbeatInterval;
-			gb28181DeviceInfo.protocol = protocol; //0 - udp; 1 - tcp
-			gb28181DeviceInfo.media_protocol = protocol;
-			strcpy(gb28181DeviceInfo.password, password);
-			gb28181DeviceInfo.log_enable = 1;         // log enable flag
-			gb28181DeviceInfo.log_level = 0;          // log level(0:TRACE,1:DEBUG,2:INFO,3:WARNING,4:ERROR,5:FATAL)
-
-			strcpy(gb28181DeviceInfo.device_id, localSIPId);
-			gb28181DeviceInfo.localSipPort = localPort;
-
-			//gb28181DeviceInfo.channel_nums = MAX_GB28181_CHANNEL_NUM;
-			//for (int i = 0; i < gb28181DeviceInfo.channel_nums; i++)
-			//{
-			//	sprintf(gb28181DeviceInfo.channel[i].id, "%s1310%06d", gb28181DeviceInfo.server_domain, i + 1);
-			//	//sprintf(gb28181DeviceInfo.channel[i].name, "ch %02d", i + 1);
-			//	strcpy(gb28181DeviceInfo.channel[i].name, "EasyIPC");
-			//	strcpy(gb28181DeviceInfo.channel[i].model, "EasyGBD");
-			//	sprintf(gb28181DeviceInfo.channel[i].owner, "Owner %02d", i + 1);
-			//	strcpy(gb28181DeviceInfo.channel[i].manufacturer, "TSINGSEE");
-			//	gb28181DeviceInfo.channel[i].longitude = (double)i + 100;
-			//	gb28181DeviceInfo.channel[i].latitude = (double)i + 10;
-			//	break;
-			//}
-			gb28181DeviceInfo.channel_nums = 1;
-			int i = 0;
-			strcpy(gb28181DeviceInfo.channel[i].id, channels->cid);
-			strcpy(gb28181DeviceInfo.channel[i].name, "EasyIPC");
-			strcpy(gb28181DeviceInfo.channel[i].model, "EasyGBD");
-			sprintf(gb28181DeviceInfo.channel[i].owner, "Owner %02d", i + 1);
-			strcpy(gb28181DeviceInfo.channel[i].manufacturer, "TSINGSEE");
-
-			libGB28181Device_Create(&gb28181DeviceInfo/*为NULL则表示从当前目录下读取config.xml*/, __GB28181DeviceCALLBACK, (void*)&mGB28181Device);
-
-			//for (int i = 0; i < MAX_GB28181_CHANNEL_NUM; i++)
-			//{
-			//	if (0 == strcmp(mGB28181Device.pChannel[i].sourceURL, "\0"))    continue;
-
-
-			//	EasyStreamClient_Init(&mGB28181Device.pChannel[i].streamClientHandle, 0);
-			//	EasyStreamClient_SetCallback(mGB28181Device.pChannel[i].streamClientHandle, __EasyStreamClientCallBack);
-			//	EasyStreamClient_OpenStream(mGB28181Device.pChannel[i].streamClientHandle,
-			//		mGB28181Device.pChannel[i].sourceURL, EASY_RTP_OVER_TCP, &mGB28181Device.pChannel[i], 1000, 20, 1);
-			//	EasyStreamClient_SetAudioEnable(mGB28181Device.pChannel[i].streamClientHandle, 1);
-			//	//EasyStreamClient_SetAudioOutFormat(mGB28181Device.pChannel[i].streamClientHandle, EASY_SDK_AUDIO_CODEC_AAC, 8000, 1);
-			//	//mGB28181Device.pChannel[i].audioOutputFormat = TRANSCODE_AUDIO_TYPE_G711U;// TRANSCODE_AUDIO_TYPE_G711U;
-
-			//	//libGB28181Device_SetVideoFormat(i, EASY_SDK_VIDEO_CODEC_H265, 0, 0, 0);
-			//	//libGB28181Device_SetAudioFormat(i, EASY_SDK_AUDIO_CODEC_AAC, 8000, 1, 16);
-			//}
-
-			OutputLog("已启动..\n");
-		}
-		else
-		{
-			OutputLog("启动中...\n");
-			ret = -1000;
-			return ret;
-		}
+		ret = -1000;
+		return ret;
+	}
 
 
 	return ret;
@@ -1181,31 +1362,36 @@ void	CEasyGBDDemoDlg::Shutdown()
 		return;
 	}
 	OutputLog("停止中...\n");
-		mGB28181Device.pChannel.sendStatus = 0;
 
-		if (NULL != mGB28181Device.pChannel.streamClientHandle)
-		{
-			EasyStreamClient_Deinit(mGB28181Device.pChannel.streamClientHandle);
-			mGB28181Device.pChannel.streamClientHandle = NULL;
-		}
+	// 先停止向GB28181推送，并阻止回调继续访问库
+	LockGB28181();
+	mGB28181Device.pChannel.sendStatus = 0;
+	mGB28181Device.isStart = false;
+	UnlockGB28181();
 
-		//ATC_Deinit(&mGB28181Device.pChannel[i].atcHandle);
-
-		if (NULL != mGB28181Device.pChannel.fDat)
-		{
-			fclose(mGB28181Device.pChannel.fDat);
-			mGB28181Device.pChannel.fDat = NULL;
-		}
-
-	libGB28181Device_Release();
-
+	// 未开启预览时先关闭采集源，确保回调完全停止后再释放设备
 	if (!isPreview)
 	{
 		CloseSource();
-		pComboxSourceType->EnableWindow(TRUE);
+		if (NULL != pComboxSourceType)	pComboxSourceType->EnableWindow(TRUE);
 	}
 
-	mGB28181Device.isStart = false;
+	libGB28181Device_Release();
+
+	if (NULL != mGB28181Device.pChannel.fDat)
+	{
+		fclose(mGB28181Device.pChannel.fDat);
+		mGB28181Device.pChannel.fDat = NULL;
+	}
+
+	// 复位通道运行状态，保证再次启动时重新设置音视频格式
+	LockGB28181();
+	mGB28181Device.pChannel.sendStatus = 0;
+	mGB28181Device.pChannel.videoCodec = 0;
+	mGB28181Device.pChannel.videoFrameNum = 0;
+	memset(&mGB28181Device.pChannel.mediaInfo, 0x00, sizeof(EASY_MEDIA_INFO_T));
+	UnlockGB28181();
+
 	OutputLog("已停止.\n");
 }
 
@@ -1213,11 +1399,26 @@ void CEasyGBDDemoDlg::OnDestroy()
 {
 	CDialogEx::OnDestroy();
 
+	// 等待正在进行的预览开关操作完成，避免释放后仍访问资源
+	if (NULL != mPreviewOpThread)
+	{
+		WaitForSingleObject(mPreviewOpThread, INFINITE);
+		CloseHandle(mPreviewOpThread);
+		mPreviewOpThread = NULL;
+		mPreviewBusy = false;
+	}
+
 	CloseSource();
 	libAudioCapturer_Deinit();
 	Shutdown();
+	if (NULL != mFrameEvent)
+	{
+		CloseHandle(mFrameEvent);
+		mFrameEvent = NULL;
+	}
 	DeinitMutex(&mLogMutex);
 	DeinitMutex(&mutexLocalFrame);
+	DeinitMutex(&mutexGB28181);
 
 	if (pGBDVideoDlg)
 	{
@@ -1231,32 +1432,43 @@ void CEasyGBDDemoDlg::OnDestroy()
 
 void CEasyGBDDemoDlg::OnBnClickedButtonBrowse()
 {
-	if (sourceType < 0)
+	if (mPreviewBusy)
 	{
-		if (!OpenSource())
+		return;
+	}
+
+	if (!isPreview)
+	{
+		int nIndex = -1;
+		int audioDeviceIndex = -1;
+		char szURL[1024] = { 0 };
+		CString errorMsg;
+		if (!PrepareOpenSource(nIndex, szURL, sizeof(szURL), audioDeviceIndex, errorMsg))
 		{
+			if (!errorMsg.IsEmpty())
+			{
+				MessageBox(errorMsg);
+			}
 			sourceType = -1;
 			return;
 		}
+
+		mPreviewSourceType = nIndex;
+		mPreviewAudioDeviceIndex = audioDeviceIndex;
+		SafeStrCopy(mPreviewURL, sizeof(mPreviewURL), szURL);
+		StartPreviewOperation(PREVIEW_ACTION_OPEN);
 	}
 	else
 	{
 		if (!mGB28181Device.isStart)
 		{
-			CloseSource();
-			pComboxSourceType->EnableWindow(TRUE);
+			StartPreviewOperation(PREVIEW_ACTION_CLOSE);
 		}
 		else
 		{
 			MessageBox(TEXT("在启动中，不可关闭"));
 			return;
 		}
-	}
-	isPreview = !isPreview;
-	GetDlgItem(IDC_BUTTON_BROWSE)->SetWindowTextW(isPreview ? TEXT("关闭预览") : TEXT("开启预览"));
-	if (!isPreview)
-	{
-		pGBDVideoDlg->Invalidate();
 	}
 
 	//wchar_t szDefaultOpenPath[MAX_PATH] = { 0 };
@@ -1274,6 +1486,64 @@ void CEasyGBDDemoDlg::OnBnClickedButtonBrowse()
 	//pEdtSourceURL->SetWindowTextW(filePath);
 }
 
+LRESULT CEasyGBDDemoDlg::OnPreviewOpDone(WPARAM, LPARAM)
+{
+	if (NULL != mPreviewOpThread)
+	{
+		WaitForSingleObject(mPreviewOpThread, INFINITE);
+		CloseHandle(mPreviewOpThread);
+		mPreviewOpThread = NULL;
+	}
+	mPreviewBusy = false;
+
+	if (mPreviewAction == PREVIEW_ACTION_OPEN)
+	{
+		if (0 == mPreviewResult)
+		{
+			isPreview = true;
+			if (NULL != pComboxSourceType)	pComboxSourceType->EnableWindow(FALSE);
+			GetDlgItem(IDC_BUTTON_BROWSE)->SetWindowTextW(TEXT("关闭预览"));
+			if (NULL != pMfcBtnPreview)
+			{
+				pMfcBtnPreview->SetWindowTextW(TEXT("关闭预览"));
+				pMfcBtnPreview->SetFaceColor(DANGER_COLOR);
+			}
+		}
+		else
+		{
+			isPreview = false;
+			sourceType = -1;
+			if (NULL != pComboxSourceType)	pComboxSourceType->EnableWindow(TRUE);
+			GetDlgItem(IDC_BUTTON_BROWSE)->SetWindowTextW(TEXT("开启预览"));
+			if (NULL != pMfcBtnPreview)
+			{
+				pMfcBtnPreview->SetWindowTextW(TEXT("开启预览"));
+				pMfcBtnPreview->SetFaceColor(SUCCESS_COLOR);
+			}
+			wchar_t wszError[256] = { 0 };
+			MByteToWChar(mPreviewError, wszError, _countof(wszError));
+			MessageBox(wszError[0] ? wszError : TEXT("打开视频源失败"));
+		}
+	}
+	else
+	{
+		isPreview = false;
+		sourceType = -1;
+		if (NULL != pComboxSourceType)	pComboxSourceType->EnableWindow(TRUE);
+		GetDlgItem(IDC_BUTTON_BROWSE)->SetWindowTextW(TEXT("开启预览"));
+		if (NULL != pMfcBtnPreview)
+		{
+			pMfcBtnPreview->SetWindowTextW(TEXT("开启预览"));
+			pMfcBtnPreview->SetFaceColor(SUCCESS_COLOR);
+		}
+		if (NULL != pGBDVideoDlg)	pGBDVideoDlg->Invalidate();
+	}
+
+	if (NULL != pMfcBtnPreview)	pMfcBtnPreview->EnableWindow(TRUE);
+	if (NULL != pMfcBtnStartup)	pMfcBtnStartup->EnableWindow(TRUE);
+	return 0;
+}
+
 
 
 
@@ -1288,109 +1558,140 @@ void CEasyGBDDemoDlg::OnCbnSelchangeComboSourceType()
 	if (NULL != pEdtSourceURL)	pEdtSourceURL->ShowWindow(isLocalVideo ? SW_HIDE : SW_SHOW);
 }
 
+void CEasyGBDDemoDlg::RecycleFrameBufferLocked(char* pData, int capacity)
+{
+	if (NULL == pData)		return;
+	if (localFrameBufferPool.size() < (size_t)LOCAL_FRAME_QUEUE_CAPACITY)
+	{
+		FRAME_BUFFER_T buffer;
+		buffer.data = pData;
+		buffer.capacity = capacity;
+		localFrameBufferPool.push_back(buffer);
+	}
+	else
+	{
+		delete[] pData;
+	}
+}
+
 void CEasyGBDDemoDlg::ProcessLocalVideoToQueue(void* pBuf, EASY_FRAME_INFO* _frameInfo, int rawVideo)
 {
+	if (!isPreview)		return;
+	if (NULL == pBuf || NULL == _frameInfo || 0 == _frameInfo->length)		return;
+
+	// 从缓冲池取出一块缓冲，在锁外完成拷贝以减少持锁时间
+	char* pData = NULL;
+	int capacity = 0;
 	LockMutex(&mutexLocalFrame);
-
-	if (localFrameInfoVector.size() >= 30)
+	if (!localFrameBufferPool.empty())
 	{
-		FRAME_INFO_VECTOR::iterator it = localFrameInfoVector.begin();
-		while (it != localFrameInfoVector.end())
-		{
-			if (NULL != it->pbuf)
-			{
-				delete[]it->pbuf;
-			}
-
-			localFrameInfoVector.erase(it);
-
-			if (localFrameInfoVector.size() < 30)	break;
-
-			it = localFrameInfoVector.begin();
-			//it++;
-		}
+		FRAME_BUFFER_T buffer = localFrameBufferPool.back();
+		localFrameBufferPool.pop_back();
+		pData = buffer.data;
+		capacity = buffer.capacity;
 	}
+	UnlockMutex(&mutexLocalFrame);
 
-	FRAME_INFO_T	localFrameInfo;
+	int frameLength = (int)_frameInfo->length;
+	if (capacity < frameLength)
+	{
+		delete[] pData;
+		pData = new char[frameLength];
+		capacity = (NULL != pData) ? frameLength : 0;
+	}
+	if (NULL == pData)
+	{
+		return;
+	}
+	memcpy(pData, pBuf, frameLength);
+
+	FRAME_INFO_T localFrameInfo;
 	memset(&localFrameInfo, 0x00, sizeof(FRAME_INFO_T));
 	memcpy(&localFrameInfo.info, _frameInfo, sizeof(EASY_FRAME_INFO));
-
 	localFrameInfo.rawVideo = rawVideo;
+	localFrameInfo.pbuf = pData;
+	localFrameInfo.capacity = capacity;
 
-	localFrameInfo.pbuf = new char[_frameInfo->length];
-	if (NULL != localFrameInfo.pbuf)
+	LockMutex(&mutexLocalFrame);
+	if (localFrameQueueCount >= LOCAL_FRAME_QUEUE_CAPACITY)
 	{
-		memcpy(localFrameInfo.pbuf, pBuf, _frameInfo->length);
-		localFrameInfoVector.push_back(localFrameInfo);
+		// 队列满时丢弃最旧一帧，其缓冲回收到缓冲池
+		FRAME_INFO_T& oldest = localFrameQueue[localFrameQueueHead];
+		RecycleFrameBufferLocked(oldest.pbuf, oldest.capacity);
+		memset(&oldest, 0x00, sizeof(FRAME_INFO_T));
+		localFrameQueueHead = (localFrameQueueHead + 1) % LOCAL_FRAME_QUEUE_CAPACITY;
+		localFrameQueueCount--;
 	}
 
+	int tail = (localFrameQueueHead + localFrameQueueCount) % LOCAL_FRAME_QUEUE_CAPACITY;
+	localFrameQueue[tail] = localFrameInfo;
+	localFrameQueueCount++;
 	UnlockMutex(&mutexLocalFrame);
+
+	if (NULL != mFrameEvent)
+	{
+		SetEvent(mFrameEvent);
+	}
 }
 
 int		CEasyGBDDemoDlg::ProcessLocalVideoFromQueue(int clear)
 {
-	int isRawVideo = 0;
-	char* pBuf = NULL;
-	EASY_FRAME_INFO localFrameInfo;
-	memset(&localFrameInfo, 0x00, sizeof(EASY_FRAME_INFO));
+	FRAME_INFO_T frame;
+	memset(&frame, 0x00, sizeof(FRAME_INFO_T));
+	bool hasFrame = false;
 
 	LockMutex(&mutexLocalFrame);
-
 	if (clear == 0)		// 逐帧处理
 	{
-		FRAME_INFO_VECTOR::iterator it = localFrameInfoVector.begin();
-		if (it != localFrameInfoVector.end())
+		if (localFrameQueueCount > 0)
 		{
-			pBuf = it->pbuf;
-			memcpy(&localFrameInfo, &it->info, sizeof(EASY_FRAME_INFO));
-			isRawVideo = it->rawVideo;
-
-			localFrameInfoVector.erase(it);
+			frame = localFrameQueue[localFrameQueueHead];
+			memset(&localFrameQueue[localFrameQueueHead], 0x00, sizeof(FRAME_INFO_T));
+			localFrameQueueHead = (localFrameQueueHead + 1) % LOCAL_FRAME_QUEUE_CAPACITY;
+			localFrameQueueCount--;
+			hasFrame = true;
 		}
 	}
 	else
 	{
-		// 删除所有帧
-		FRAME_INFO_VECTOR::iterator it = localFrameInfoVector.begin();
-		while (it != localFrameInfoVector.end())
+		// 删除所有帧及缓冲池
+		for (int i = 0; i < localFrameQueueCount; i++)
 		{
-			if (NULL != it->pbuf)
-			{
-				delete[]it->pbuf;
-			}
-			localFrameInfoVector.erase(it);
-			it = localFrameInfoVector.begin();
+			int idx = (localFrameQueueHead + i) % LOCAL_FRAME_QUEUE_CAPACITY;
+			delete[] localFrameQueue[idx].pbuf;
+			memset(&localFrameQueue[idx], 0x00, sizeof(FRAME_INFO_T));
 		}
-
-		localFrameInfoVector.clear();
+		localFrameQueueHead = 0;
+		localFrameQueueCount = 0;
+		for (FRAME_BUFFER_VECTOR::iterator it = localFrameBufferPool.begin(); it != localFrameBufferPool.end(); ++it)
+		{
+			delete[] it->data;
+		}
+		localFrameBufferPool.clear();
 	}
-
 	UnlockMutex(&mutexLocalFrame);
 
-	if (clear == 1)		return 0;
+	if (clear != 0)		return 0;
+	if (!hasFrame)		return -1;
 
-	int ret = -1;
-	if (NULL != pBuf)
+	if (isPreview && NULL != frame.pbuf)
 	{
-		ret = 0;
-
-		if (isPreview)
-		{
-			/*if ((!findLocalKeyframe) ||
-				(findLocalKeyframe && localFrameInfo.type == 0x01))
-			{*/
-				RenderVideo(&localVideoRender, pBuf, &localFrameInfo, isRawVideo);
-				findLocalKeyframe = false;
-			//}
-		}
-		else
-		{
-			findLocalKeyframe = true;
-		}
-		delete[]pBuf;
+		RenderVideo(&localVideoRender, frame.pbuf, &frame.info, frame.rawVideo);
+		findLocalKeyframe = false;
+	}
+	else
+	{
+		findLocalKeyframe = true;
 	}
 
-	return ret;
+	if (NULL != frame.pbuf)
+	{
+		LockMutex(&mutexLocalFrame);
+		RecycleFrameBufferLocked(frame.pbuf, frame.capacity);
+		UnlockMutex(&mutexLocalFrame);
+	}
+
+	return 0;
 }
 
 void	CEasyGBDDemoDlg::RenderVideo(VIDEO_RENDER_T* pRender, void* pBuf, EASY_FRAME_INFO* _frameInfo, int rawVideo)
@@ -1448,7 +1749,7 @@ void	CEasyGBDDemoDlg::RenderVideo(VIDEO_RENDER_T* pRender, void* pBuf, EASY_FRAM
 		if (NULL == pRender->d3dHandle)
 		{
 			char fontName[32] = { 0 };
-			strcpy(fontName, "Arial");
+			SafeStrCopy(fontName, sizeof(fontName), "Arial");
 			D3D_FONT    d3dFont;
 			memset(&d3dFont, 0x00, sizeof(D3D_FONT));
 			MByteToWChar(fontName, d3dFont.name, sizeof(d3dFont.name) / sizeof(d3dFont.name[0]));
@@ -1524,7 +1825,7 @@ void CEasyGBDDemoDlg::OnBnClickedButtonSetLongLat()
 	// TODO: 在此添加控件通知处理程序代码
 	wchar_t wszLong[16] = { 0 };
 	char szLong[16] = { 0 };
-	GetDlgItem(IDC_EDIT_LONG)->GetWindowTextW(wszLong, sizeof(wszLong));
+	GetDlgItem(IDC_EDIT_LONG)->GetWindowTextW(wszLong, _countof(wszLong));
 	WCharToMByte(wszLong, szLong, sizeof(szLong) / sizeof(szLong[0]));
 
 	bool _isNumber = isNumber(szLong);
@@ -1535,7 +1836,7 @@ void CEasyGBDDemoDlg::OnBnClickedButtonSetLongLat()
 
 	wchar_t wszLat[16] = { 0 };
 	char szLat[16] = { 0 };
-	GetDlgItem(IDC_EDIT_LAT)->GetWindowTextW(wszLat, sizeof(wszLat));
+	GetDlgItem(IDC_EDIT_LAT)->GetWindowTextW(wszLat, _countof(wszLat));
 	WCharToMByte(wszLat, szLat, sizeof(szLat) / sizeof(szLat[0]));
 	_isNumber = isNumber(szLat);
 	if (!_isNumber) {
@@ -1553,8 +1854,6 @@ void CEasyGBDDemoDlg::OnBnClickedMfcbuttonBrowse()
 {
 	// TODO: 在此添加控件通知处理程序代码
 	OnBnClickedButtonBrowse();
-	pMfcBtnPreview->SetWindowTextW(isPreview ? TEXT("关闭预览") : TEXT("开启预览"));
-	pMfcBtnPreview->SetFaceColor(isPreview ? DANGER_COLOR : SUCCESS_COLOR);
 }
 
 
