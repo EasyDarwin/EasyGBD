@@ -19,6 +19,13 @@
 static COLORREF SUCCESS_COLOR = RGB(103, 194, 58);
 static COLORREF DANGER_COLOR = RGB(245, 108, 108);
 
+// 后台释放流客户端的任务上下文，句柄和会话由释放线程负责回收
+typedef struct __STREAM_DEINIT_TASK_T
+{
+	Easy_Handle			handle;
+	STREAM_SESSION_T*	pSession;
+}STREAM_DEINIT_TASK;
+
 
 
 // 用于应用程序“关于”菜单项的 CAboutDlg 对话框
@@ -80,6 +87,7 @@ CEasyGBDDemoDlg::CEasyGBDDemoDlg(CWnd* pParent /*=nullptr*/)
 	mFrameEvent = CreateEvent(NULL, FALSE, FALSE, NULL);
 	isPreview = false;
 	streamClientHandle = NULL;
+	mStreamSession = NULL;
 	pRenderThread = NULL;
 	findLocalKeyframe = false;
 	memset(&localVideoRender, 0x00, sizeof(localVideoRender));
@@ -439,9 +447,13 @@ void CEasyGBDDemoDlg::LoadLocalDevice()
 
 int Easy_APICALL __EasyStreamClientCallBack(void* _channelPtr, int _frameType, void* pBuf, EASY_FRAME_INFO* _frameInfo)
 {
-	GB28181_CHANNEL_T* pChannel = (GB28181_CHANNEL_T*)_channelPtr;
-	if (NULL == pChannel || NULL == _frameInfo)		return 0;
-	CEasyGBDDemoDlg* pThis = (CEasyGBDDemoDlg*)pChannel->userptr;
+	STREAM_SESSION_T* pSession = (STREAM_SESSION_T*)_channelPtr;
+	if (NULL == pSession || NULL == _frameInfo)		return 0;
+	if (0 == InterlockedCompareExchange(&pSession->active, 1, 1))		return 0;
+
+	GB28181_CHANNEL_T* pChannel = pSession->pChannel;
+	if (NULL == pChannel)		return 0;
+	CEasyGBDDemoDlg* pThis = pSession->pThis;
 	if (NULL == pThis)		return 0;
 
 	if (_frameType == EASY_SDK_VIDEO_FRAME_FLAG)
@@ -790,8 +802,15 @@ bool CEasyGBDDemoDlg::OpenSourceInternal(int nIndex, const char* szURL, int audi
 		}
 
 		EasyStreamClient_SetCallback(streamClientHandle, __EasyStreamClientCallBack);
+
+		STREAM_SESSION_T* pSession = new STREAM_SESSION_T;
+		pSession->pChannel = &mGB28181Device.pChannel;
+		pSession->pThis = this;
+		pSession->active = 1;
+		mStreamSession = pSession;
+
 		ULONGLONG openStartTick = GetTickCount64();
-		EasyStreamClient_OpenStream(streamClientHandle, (char*)szURL, EASY_RTP_OVER_TCP, &mGB28181Device.pChannel, 1000, 20, 1);
+		EasyStreamClient_OpenStream(streamClientHandle, (char*)szURL, EASY_RTP_OVER_TCP, pSession, 1000, 20, 1);
 		OutputLog("视频源打开返回耗时: %u ms\n", (unsigned int)(GetTickCount64() - openStartTick));
 	}
 
@@ -846,12 +865,71 @@ bool CEasyGBDDemoDlg::OpenSource()
 	return ok;
 }
 
+DWORD WINAPI CEasyGBDDemoDlg::StreamDeinitThreadProc(void* lpParam)
+{
+	STREAM_DEINIT_TASK* pTask = (STREAM_DEINIT_TASK*)lpParam;
+	if (NULL == pTask)
+	{
+		return 0;
+	}
+
+	HRESULT hrCo = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+	EasyStreamClient_Deinit(pTask->handle);
+	if (SUCCEEDED(hrCo))
+	{
+		CoUninitialize();
+	}
+
+	delete pTask->pSession;
+	delete pTask;
+	return 0;
+}
+
 bool CEasyGBDDemoDlg::CloseSource()
 {
+	isPreview = false;
+	findLocalKeyframe = false;
+
+	// 先屏蔽旧流回调，避免释放期间回调访问正在销毁的渲染资源
+	STREAM_SESSION_T* pSession = mStreamSession;
+	mStreamSession = NULL;
+	if (NULL != pSession)
+	{
+		InterlockedExchange(&pSession->active, 0);
+	}
+
 	if (NULL != streamClientHandle)
 	{
-		EasyStreamClient_Deinit(streamClientHandle);
+		Easy_Handle handleToClose = streamClientHandle;
 		streamClientHandle = NULL;
+
+		STREAM_DEINIT_TASK* pTask = new STREAM_DEINIT_TASK;
+		pTask->handle = handleToClose;
+		pTask->pSession = pSession;
+		pSession = NULL;
+
+		HANDLE hDeinitThread = CreateThread(NULL, 0, StreamDeinitThreadProc, pTask, 0, NULL);
+		if (NULL != hDeinitThread)
+		{
+			// 虚拟摄像头等设备停止出帧时，底层取流线程可能阻塞，导致 Deinit 长时间不返回；
+			// 超时后不再等待，由后台线程在退出时自行回收资源，保证关闭预览不卡死
+			DWORD waitRet = WaitForSingleObject(hDeinitThread, STREAM_DEINIT_WAIT_TIMEOUT_MS);
+			if (WAIT_OBJECT_0 != waitRet)
+			{
+				OutputLog("视频源释放超时，已转入后台释放\n");
+			}
+			CloseHandle(hDeinitThread);
+		}
+		else
+		{
+			EasyStreamClient_Deinit(handleToClose);
+			delete pTask->pSession;
+			delete pTask;
+		}
+	}
+	else if (NULL != pSession)
+	{
+		delete pSession;
 	}
 
 	if (mAudioOpened)
@@ -880,8 +958,6 @@ bool CEasyGBDDemoDlg::CloseSource()
 		D3D_Release(&localVideoRender.d3dHandle);
 		localVideoRender.d3dHandle = NULL;
 	}
-	isPreview = false;
-	findLocalKeyframe = false;
 	sourceType = -1;
 	return true;
 }

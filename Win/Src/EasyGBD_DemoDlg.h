@@ -64,6 +64,18 @@ typedef struct __GB28181_DEVICE_T
 	GB28181_CHANNEL_T pChannel;
 }GB28181_DEVICE_T;
 
+class CEasyGBDDemoDlg;
+
+// 每次打开视频源对应一个会话，关闭后即使底层释放线程未及时退出，旧回调也会被屏蔽
+typedef struct __STREAM_SESSION_T
+{
+	GB28181_CHANNEL_T*	pChannel;
+	CEasyGBDDemoDlg*	pThis;
+	volatile LONG		active;
+}STREAM_SESSION_T;
+
+#define STREAM_DEINIT_WAIT_TIMEOUT_MS	1500
+
 #define MAX_GB28181_CHANNEL_NUM		1
 
 //typedef struct __GB28181_DEVICE_LIST_T
@@ -174,6 +186,7 @@ public:
 	HANDLE				mFrameEvent;
 	volatile bool		isPreview;		// 预览
 	Easy_Handle  streamClientHandle;
+	STREAM_SESSION_T*	mStreamSession;
 	VIDEO_RENDER_T	localVideoRender;
 	bool			findLocalKeyframe;
 
@@ -208,6 +221,7 @@ public:
 	bool CloseSource();
 	void StartPreviewOperation(int action);
 	static DWORD WINAPI PreviewOpThreadProc(void* lpParam);
+	static DWORD WINAPI StreamDeinitThreadProc(void* lpParam);
 	void UpdateSelectFileButton();
 
 	void ProcessLocalVideoToQueue(void* pBuf, EASY_FRAME_INFO* _frameInfo, int rawVideo);
